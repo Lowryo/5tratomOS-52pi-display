@@ -4,8 +4,8 @@
 #
 # Two ways to run it:
 #   A) From a downloaded copy of this repository:   ./install.sh
-#   B) Straight from GitHub (pinned release):
-#        curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/v1.0.0/install.sh | bash
+#   B) Straight from GitHub:
+#        curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main/install.sh | bash
 #
 # Run it as your normal user (it uses sudo where needed), not as root.
 ###############################################################################
@@ -16,17 +16,19 @@ APP="5tratum-oled"
 SERVICE="${APP}.service"
 
 # The release this installer belongs to. In download mode the other files are
-# fetched from this tag and must match the checksums below, so everything that
-# gets installed is tied to this one script. tools/update-checksums.sh rewrites
-# the two SHA256 lines.
+# fetched from the exact commit named in PINNED_COMMIT (a commit never changes)
+# and must match the checksums below, so everything that gets installed is tied
+# to this one script. tools/update-checksums.sh rewrites the two SHA256 lines
+# and checks them against that commit.
 RELEASE="v1.0.0"
+PINNED_COMMIT="478bbf83ab4d0e8c7dad8989082a57f467b3d300"
 SHA256_OLED_PY="28b0577d8535c69ac4383c7c9488a95ba688b22707a56eca824543665b5e7610"
 SHA256_SERVICE="49b060dea53f8b3e97d7553b1658666b27e41b92956e038280119b277c1e6bee"
 
 DEFAULT_INSTALL_DIR="/opt/${APP}"
 INSTALL_DIR="${OLED_INSTALL_DIR:-${DEFAULT_INSTALL_DIR}}"
 UNIT_DIR="${OLED_UNIT_DIR:-/etc/systemd/system}"
-REPO_RAW="${OLED_REPO_RAW:-https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/${RELEASE}}"
+REPO_RAW="${OLED_REPO_RAW:-https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/${PINNED_COMMIT}}"
 I2C_DEV="${OLED_I2C_DEV:-/dev/i2c-1}"
 START_WAIT="${OLED_START_WAIT:-12}"
 FILES=(oled.py "${SERVICE}")
