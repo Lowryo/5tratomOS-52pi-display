@@ -40,15 +40,15 @@ Check your module's own markings first. An SH1106 panel (common on 1.3" modules)
 Open a terminal on the Pi as your normal user and run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/v1.0.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main/install.sh | bash
 ```
 
-That installs release `v1.0.0`. The installer downloads the other files from the same release and checks them against SHA-256 values built into it, so nothing is installed if a file does not match.
+That installs release `v1.0.0`. The installer downloads the program files from one fixed commit and checks them against SHA-256 values built into it, so nothing is installed if a file does not match.
 
 Or download the repository and run the installer from it:
 
 ```bash
-git clone --branch v1.0.0 https://github.com/Lowryo/5tratomOS-52pi-display.git
+git clone https://github.com/Lowryo/5tratomOS-52pi-display.git
 cd 5tratomOS-52pi-display
 ./install.sh
 ```
@@ -107,7 +107,7 @@ Running the installer again replaces `oled.py`, so keep a note of any changes yo
 ## Uninstall
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/v1.0.0/uninstall.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main/uninstall.sh | bash
 ```
 
 or `./uninstall.sh` from a downloaded copy. This removes the service and the files the installer put in `/opt/5tratum-oled`. I2C is left enabled.
@@ -136,10 +136,9 @@ or `./uninstall.sh` from a downloaded copy. This removes the service and the fil
 
 ## Releasing (maintainers)
 
-The install command points at a tag, and `install.sh` carries the tag name and the SHA-256 of `oled.py` and `5tratum-oled.service`. For a new release:
+`install.sh` downloads `oled.py` and `5tratum-oled.service` from the commit named in `PINNED_COMMIT` and checks them against the SHA-256 values it carries. A release is therefore two steps:
 
-1. Change `RELEASE` in `install.sh` and the version in the URLs in this README.
-2. Run `tools/update-checksums.sh` and commit the result.
-3. Merge, then tag that commit with the same name as `RELEASE`.
+1. Merge the change to `oled.py` or `5tratum-oled.service`, and note the resulting commit on `main`.
+2. In a second change, set `PINNED_COMMIT` in `install.sh` to that commit, update `RELEASE` and the version named in this README, run `tools/update-checksums.sh`, and merge.
 
-`tools/update-checksums.sh --check` exits non-zero if the checksums are out of date.
+`tools/update-checksums.sh --check` exits non-zero if the checksums do not match the local files or the pinned commit. Tagging the second commit with the release name is good practice but the installer does not depend on it.
