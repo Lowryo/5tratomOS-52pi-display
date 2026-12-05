@@ -28,6 +28,7 @@ HTTP_TIMEOUT = 0.5          # per socket operation, pool APIs
 HTTP_TOTAL_SECONDS = 2.0    # whole request, pool APIs
 HTTP_MAX_BYTES = 1_000_000  # largest reply accepted
 MINING_POLL_SECONDS = 5.0
+NETWORK_POLL_SECONDS = 5.0
 INIT_RETRY_SECONDS = 5.0
 INIT_WAIT_SECONDS = 300.0
 
@@ -705,7 +706,7 @@ class Telemetry:
 
     def __init__(self):
         self.active_coins = []                            # written by poll_pools
-        self.network = ("no-ip", (False, None, "", ""))   # written by poll_pools
+        self.network = ("no-ip", (False, None, "", ""))   # written by poll_network
         self.mux_attack = None                            # written by poll_mux
         self.pools_ready = threading.Event()
         self.mux_ready = threading.Event()
@@ -727,13 +728,16 @@ def poll_mux():
 
 def poll_pools():
     TELEMETRY.active_coins = get_active_coins()
+
+
+def poll_network():
     TELEMETRY.network = (get_ip(), get_wifi_info())
 
 
 def poll_forever(name, interval, step, ready):
-    """Run `step` every `interval` seconds on its own thread. 5tratMux and the
-    pool APIs each get one, so a slow pool cannot delay attack updates, and
-    neither can freeze the display."""
+    """Run `step` every `interval` seconds on its own thread. 5tratMux, the pool
+    APIs and the local network lookup each get one, so none of them can delay
+    another, and none can freeze the display."""
     while True:
         started = time.monotonic()
         try:
@@ -749,6 +753,8 @@ def main():
                      args=("mux", MUX_POLL_SECONDS, poll_mux, TELEMETRY.mux_ready)).start()
     threading.Thread(target=poll_forever, name="poll-pools", daemon=True,
                      args=("pools", MINING_POLL_SECONDS, poll_pools, TELEMETRY.pools_ready)).start()
+    threading.Thread(target=poll_forever, name="poll-network", daemon=True,
+                     args=("network", NETWORK_POLL_SECONDS, poll_network, threading.Event())).start()
     boot_animation()
     # Give the first polls a moment so the first page is not a false "No active miner".
     TELEMETRY.pools_ready.wait(timeout=4.0)

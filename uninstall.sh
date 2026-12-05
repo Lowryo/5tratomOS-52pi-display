@@ -21,6 +21,14 @@ fail() { echo "[${APP}] ERROR: $*" >&2; exit 1; }
 [[ "${INSTALL_DIR}" == /* && "${INSTALL_DIR}" != "/" ]] || fail "Install folder '${INSTALL_DIR}' must be an absolute path."
 [[ "${UNIT_DIR}" == /* && "${UNIT_DIR}" != "/" ]] || fail "Unit folder '${UNIT_DIR}' must be an absolute path."
 
+# One install or uninstall at a time.
+LOCK_DIR="/run/${APP}.lock"
+if ! sudo mkdir "${LOCK_DIR}" 2>/dev/null; then
+  fail "Another install or uninstall of ${APP} is running (${LOCK_DIR} exists).
+  If that is not the case, remove it with: sudo rmdir ${LOCK_DIR}"
+fi
+trap 'sudo rmdir "${LOCK_DIR}" 2>/dev/null || true' EXIT
+
 # Ask systemd about the service. An answer is required: a failed query is not
 # treated as "stopped".
 unit_property() {

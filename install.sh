@@ -20,8 +20,8 @@ SERVICE="${APP}.service"
 # gets installed is tied to this one script. tools/update-checksums.sh rewrites
 # the two SHA256 lines.
 RELEASE="v1.0.0"
-SHA256_OLED_PY="85a983d19c3954fdefe69d50154d0512b20a1b33823002eeee063020dedaf179"
-SHA256_SERVICE="53c822b0b01a1a43aa01981360dbea1f8d0890649a06b1e9e5abb13ec0eb1808"
+SHA256_OLED_PY="28b0577d8535c69ac4383c7c9488a95ba688b22707a56eca824543665b5e7610"
+SHA256_SERVICE="49b060dea53f8b3e97d7553b1658666b27e41b92956e038280119b277c1e6bee"
 
 DEFAULT_INSTALL_DIR="/opt/${APP}"
 INSTALL_DIR="${OLED_INSTALL_DIR:-${DEFAULT_INSTALL_DIR}}"
@@ -44,15 +44,20 @@ SAFE_PATH='^/[A-Za-z0-9._/ -]*[A-Za-z0-9._-]$'
 VENV="${INSTALL_DIR}/venv"
 VENV_MARK="${VENV}/.created-by-${APP}"
 
-# Succeeds only when the path and every folder above it belong to root and
-# cannot be written by group or others. Files in such a place are safe to run
-# with sudo; anywhere else, another account could have swapped them.
+# Succeeds only when the path and every folder above it are real folders (no
+# symbolic links) that belong to root and cannot be written by group or others.
+# Files in such a place are safe to run with sudo; anywhere else, another
+# account could have swapped them. Links are refused because the folders above
+# a link's target would otherwise go unchecked.
 root_controlled() {
   local p="$1" owner mode
   while :; do
+    if [[ -L "${p}" ]]; then
+      echo "${p} is a symbolic link (give the real path instead)"; return 1
+    fi
     if [[ -e "${p}" ]]; then
-      owner="$(stat -Lc '%u' "${p}")"
-      mode="$(stat -Lc '%a' "${p}")"
+      owner="$(stat -c '%u' "${p}")"
+      mode="$(stat -c '%a' "${p}")"
       if [[ "${owner}" != "0" ]]; then
         echo "${p} is not owned by root"; return 1
       fi
@@ -124,47 +129,101 @@ fi
 # ---------------------------------------------------------------------------
 # Staging folder, and putting things back if the install fails part-way
 # ---------------------------------------------------------------------------
+LOCK_DIR="/run/${APP}.lock"
+HAVE_LOCK=false
 STAGE="$(mktemp -d)"
 CHANGED=false
 CREATED_DIR=false
 CREATED_VENV=false
 HAD_OLED=false
 HAD_UNIT=false
+WAS_ENABLED=false
+WAS_ACTIVE=false
+
+# Undo what this run changed. Every step is checked; if any of them fails the
+# saved copies are kept and their location is reported.
+roll_back() {
+  local ok=true
+  say "The install did not complete; putting things back as they were..."
+  if [[ "${HAD_UNIT}" == "true" ]]; then
+    sudo install -m 0644 "${STAGE}/previous.service" "${UNIT_DIR}/${SERVICE}" || ok=false
+    if [[ "${HAD_OLED}" == "true" ]]; then
+      sudo install -m 0755 "${STAGE}/previous-oled.py" "${INSTALL_DIR}/oled.py" || ok=false
+    fi
+    sudo systemctl daemon-reload || ok=false
+    if [[ "${WAS_ENABLED}" == "true" ]]; then
+      sudo systemctl enable "${SERVICE}" >/dev/null 2>&1 || ok=false
+    else
+      sudo systemctl disable "${SERVICE}" >/dev/null 2>&1 || ok=false
+    fi
+    if [[ "${WAS_ACTIVE}" == "true" ]]; then
+      sudo systemctl restart "${SERVICE}" || ok=false
+    else
+      sudo systemctl stop "${SERVICE}" || ok=false
+    fi
+  else
+    # First install: stop the new service, and only remove its files once
+    # systemd confirms it is no longer running.
+    sudo systemctl disable --now "${SERVICE}" >/dev/null 2>&1
+    if systemctl is-active --quiet "${SERVICE}"; then
+      say "WARNING: ${SERVICE} could not be stopped, so its files were left in place."
+      ok=false
+    else
+      sudo rm -f "${UNIT_DIR:?}/${SERVICE:?}" || ok=false
+      sudo systemctl daemon-reload || ok=false
+      if [[ "${HAD_OLED}" == "true" ]]; then
+        sudo install -m 0755 "${STAGE}/previous-oled.py" "${INSTALL_DIR}/oled.py" || ok=false
+      else
+        sudo rm -f "${INSTALL_DIR:?}/oled.py" || ok=false
+      fi
+      if [[ "${CREATED_VENV}" == "true" ]]; then
+        sudo rm -rf "${INSTALL_DIR:?}/venv" || ok=false
+      fi
+      if [[ "${CREATED_DIR}" == "true" ]]; then
+        sudo rmdir "${INSTALL_DIR}" 2>/dev/null || true
+      fi
+    fi
+  fi
+  if [[ "${ok}" == "true" ]]; then
+    if [[ "${HAD_UNIT}" == "true" ]]; then
+      say "The previous version is back in place, in the state it was in before."
+    else
+      say "Nothing from this install was left behind."
+    fi
+    return 0
+  fi
+  say "WARNING: not everything could be put back."
+  return 1
+}
 
 finish() {
   local code=$?
   set +e
+  local keep_stage=false
   if [[ ${code} -ne 0 && "${CHANGED}" == "true" ]]; then
-    say "The install did not complete; putting things back as they were..."
-    if [[ "${HAD_UNIT}" == "true" ]]; then
-      sudo install -m 0644 "${STAGE}/previous.service" "${UNIT_DIR}/${SERVICE}"
-    else
-      sudo systemctl disable --now "${SERVICE}" >/dev/null 2>&1
-      sudo rm -f "${UNIT_DIR:?}/${SERVICE:?}"
-    fi
-    if [[ "${HAD_OLED}" == "true" ]]; then
-      sudo install -m 0755 "${STAGE}/previous-oled.py" "${INSTALL_DIR}/oled.py"
-    else
-      sudo rm -f "${INSTALL_DIR:?}/oled.py"
-    fi
-    if [[ "${CREATED_VENV}" == "true" ]]; then
-      sudo rm -rf "${INSTALL_DIR:?}/venv"
-    fi
-    if [[ "${CREATED_DIR}" == "true" ]]; then
-      sudo rmdir "${INSTALL_DIR}" 2>/dev/null
-    fi
-    sudo systemctl daemon-reload
-    if [[ "${HAD_UNIT}" == "true" ]]; then
-      sudo systemctl restart "${SERVICE}"
-      say "The previous version has been restored and restarted."
-    else
-      say "Nothing from this install was left behind."
-    fi
+    roll_back || keep_stage=true
   fi
-  rm -rf "${STAGE:?}"
+  if [[ "${keep_stage}" == "true" ]]; then
+    say "The saved copies of the previous files were kept in ${STAGE}"
+  else
+    rm -rf "${STAGE:?}"
+  fi
+  if [[ "${HAVE_LOCK}" == "true" ]]; then
+    sudo rmdir "${LOCK_DIR}" 2>/dev/null
+  fi
   exit "${code}"
 }
 trap finish EXIT
+
+# ---------------------------------------------------------------------------
+# One install or uninstall at a time
+# ---------------------------------------------------------------------------
+if sudo mkdir "${LOCK_DIR}" 2>/dev/null; then
+  HAVE_LOCK=true
+else
+  fail "Another install or uninstall of ${APP} is running (${LOCK_DIR} exists).
+  If that is not the case, remove it with: sudo rmdir ${LOCK_DIR}"
+fi
 
 # ---------------------------------------------------------------------------
 # Step 1: collect the files into the staging folder (nothing is installed yet)
@@ -266,6 +325,8 @@ fi
 if [[ -f "${UNIT_DIR}/${SERVICE}" ]]; then
   cp "${UNIT_DIR}/${SERVICE}" "${STAGE}/previous.service"
   HAD_UNIT=true
+  if systemctl is-enabled --quiet "${SERVICE}" 2>/dev/null; then WAS_ENABLED=true; fi
+  if systemctl is-active --quiet "${SERVICE}" 2>/dev/null; then WAS_ACTIVE=true; fi
 fi
 
 CHANGED=true
@@ -276,15 +337,16 @@ fi
 if ! reason="$(root_controlled "${INSTALL_DIR}")"; then
   fail "Cannot install to ${INSTALL_DIR}: ${reason}."
 fi
-if [[ "${ADOPT_VENV}" == "true" ]]; then
-  sudo touch "${VENV_MARK}"
-fi
-if [[ ! -x "${VENV}/bin/python" ]]; then
-  # The marker goes in before the environment is built, so an interrupted
-  # install leaves a folder this installer still recognises as its own.
+if [[ ! -e "${VENV}" ]]; then
+  # A brand-new environment: the marker goes in before it is built, so an
+  # interrupted install leaves a folder this installer still recognises.
   CREATED_VENV=true
   sudo mkdir -p "${VENV}"
   sudo touch "${VENV_MARK}"
+fi
+if [[ ! -x "${VENV}/bin/python" ]]; then
+  # Build (or rebuild in place) the environment. One that existed before this
+  # run is never deleted by a failed install.
   sudo python3 -m venv --system-site-packages "${VENV}"
 fi
 sudo "${VENV}/bin/python" -m pip install --quiet --disable-pip-version-check 'luma.oled>=3.13,<4'
@@ -310,6 +372,10 @@ sleep "${START_WAIT}"
 if ! systemctl is-active --quiet "${SERVICE}"; then
   sudo journalctl -u "${SERVICE}" -n 15 --no-pager 2>/dev/null || true
   fail "${SERVICE} did not stay running (its last log lines are above)."
+fi
+
+if [[ "${ADOPT_VENV}" == "true" ]]; then
+  sudo touch "${VENV_MARK}"
 fi
 
 say "Installed. The service is running as user '${RUN_USER}'."
