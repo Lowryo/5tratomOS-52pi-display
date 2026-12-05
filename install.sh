@@ -1,112 +1,139 @@
 #!/usr/bin/env bash
-
 ###############################################################################
-# install.sh – Automated installer for 5tratomOS 52Pi display dashboard
+# install.sh - installer for the 5tratumOS OLED display (oled.py)
 #
-# Supports:
-#   A) One-liner install (curl | bash)  -> downloads required files from GitHub
-#   B) Local install (cloned repo)      -> uses local files
+# Two ways to run it:
+#   A) From a downloaded copy of this repository:   ./install.sh
+#   B) Straight from GitHub:
+#        curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main/install.sh | bash
 #
-# One-liner:
-#   curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main/install.sh | bash
+# Run it as your normal user (it uses sudo where needed), not as root.
 ###############################################################################
 
 set -euo pipefail
 
-APP_NAME="5tratom-display"
-TARGET_DIR="/opt/${APP_NAME}"
-SERVICE_NAME="5tratom-display.service"
+APP="5tratum-oled"
+SERVICE="${APP}.service"
+INSTALL_DIR="${OLED_INSTALL_DIR:-/opt/${APP}}"
+UNIT_DIR="${OLED_UNIT_DIR:-/etc/systemd/system}"
+REPO_RAW="${OLED_REPO_RAW:-https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main}"
+FILES=(oled.py "${SERVICE}")
 
-# Repo raw base (for one-liner installs)
-REPO_BASE="https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main"
+say()  { echo "[${APP}] $*"; }
+fail() { echo "[${APP}] ERROR: $*" >&2; exit 1; }
 
-echo "[${APP_NAME}] Starting installation..."
-
-##########################################################################
-# Step 1: Install system packages
-##########################################################################
-echo "[${APP_NAME}] Updating package lists and installing system dependencies..."
-sudo apt-get update -y
-sudo apt-get install -y \
-  python3 \
-  python3-pip \
-  python3-dev \
-  build-essential \
-  libjpeg-dev \
-  zlib1g-dev \
-  libfreetype6-dev \
-  i2c-tools \
-  curl
-
-##########################################################################
-# Step 2: Install Python packages
-##########################################################################
-echo "[${APP_NAME}] Installing Python packages via pip..."
-sudo pip3 install --no-cache-dir --break-system-packages \
-  luma.oled \
-  Pillow \
-  psutil \
-  netifaces
-
-##########################################################################
-# Step 3: Put files into place
-##########################################################################
-echo "[${APP_NAME}] Creating target directory ${TARGET_DIR}..."
-sudo mkdir -p "${TARGET_DIR}"
-
-# Detect whether we have local files (cloned repo install)
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-# Install dashboard.py
-if [[ -f "${SCRIPT_DIR}/dashboard.py" ]]; then
-  echo "[${APP_NAME}] Using local dashboard.py"
-  sudo install -m 0755 "${SCRIPT_DIR}/dashboard.py" "${TARGET_DIR}/dashboard.py"
-else
-  echo "[${APP_NAME}] Downloading dashboard.py from GitHub..."
-  sudo curl -fsSL "${REPO_BASE}/dashboard.py" -o "${TARGET_DIR}/dashboard.py"
-  sudo chmod +x "${TARGET_DIR}/dashboard.py"
+# ---------------------------------------------------------------------------
+# Who will the display run as?
+# ---------------------------------------------------------------------------
+RUN_USER="${OLED_USER:-${SUDO_USER:-$(id -un)}}"
+if [[ "${RUN_USER}" == "root" ]]; then
+  fail "Run this as your normal user, not root (or set OLED_USER=<user>)."
 fi
+id "${RUN_USER}" >/dev/null 2>&1 || fail "User '${RUN_USER}' does not exist."
 
-# Install service file
-if [[ -f "${SCRIPT_DIR}/${SERVICE_NAME}" ]]; then
-  echo "[${APP_NAME}] Using local ${SERVICE_NAME}"
-  sudo install -m 0644 "${SCRIPT_DIR}/${SERVICE_NAME}" "/etc/systemd/system/${SERVICE_NAME}"
-else
-  echo "[${APP_NAME}] Downloading ${SERVICE_NAME} from GitHub..."
-  sudo curl -fsSL "${REPO_BASE}/${SERVICE_NAME}" -o "/etc/systemd/system/${SERVICE_NAME}"
-fi
-
-##########################################################################
-# Step 4: Enable I²C if necessary
-##########################################################################
-CONFIG="/boot/config.txt"
-PARAM="dtparam=i2c_arm=on"
-I2C_ENABLED_NOW=false
-
-if [[ -f "${CONFIG}" ]]; then
-  if ! grep -q "^${PARAM}$" "${CONFIG}"; then
-    echo "[${APP_NAME}] Enabling I²C in ${CONFIG}..."
-    echo "${PARAM}" | sudo tee -a "${CONFIG}" >/dev/null
-    I2C_ENABLED_NOW=true
-  else
-    echo "[${APP_NAME}] I²C already enabled in ${CONFIG}. Skipping."
+# ---------------------------------------------------------------------------
+# Refuse to run alongside another display service on the same panel
+# ---------------------------------------------------------------------------
+for other in oled.service 5tratom-display.service; do
+  if systemctl is-active --quiet "${other}" 2>/dev/null; then
+    fail "${other} is already driving the display. Stop it first:
+    sudo systemctl disable --now ${other}
+  then run this installer again."
   fi
-else
-  echo "[${APP_NAME}] WARNING: ${CONFIG} not found. If I²C isn't enabled, enable it manually."
+done
+
+# ---------------------------------------------------------------------------
+# Step 1: collect the files into a staging folder (nothing is installed yet)
+# ---------------------------------------------------------------------------
+STAGE="$(mktemp -d)"
+trap 'rm -rf "${STAGE}"' EXIT
+
+SRC_DIR=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 
-##########################################################################
-# Step 5: Enable and start the service
-##########################################################################
-echo "[${APP_NAME}] Reloading systemd daemon and enabling service..."
+if [[ -n "${SRC_DIR}" && -f "${SRC_DIR}/oled.py" && -f "${SRC_DIR}/${SERVICE}" ]]; then
+  say "Using the files next to install.sh (${SRC_DIR})"
+  for f in "${FILES[@]}"; do cp "${SRC_DIR}/${f}" "${STAGE}/${f}"; done
+else
+  say "Downloading files from GitHub..."
+  command -v curl >/dev/null 2>&1 || fail "curl is not installed (sudo apt-get install curl)."
+  for f in "${FILES[@]}"; do
+    curl -fsSL "${REPO_RAW}/${f}" -o "${STAGE}/${f}" || fail "Could not download ${f}."
+    [[ -s "${STAGE}/${f}" ]] || fail "Downloaded ${f} is empty."
+  done
+fi
+
+# ---------------------------------------------------------------------------
+# Step 2: system packages
+# ---------------------------------------------------------------------------
+say "Installing system packages..."
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  python3 python3-venv python3-pil fonts-dejavu-core iw iproute2 i2c-tools
+
+python3 -m py_compile "${STAGE}/oled.py" || fail "oled.py failed its syntax check; nothing was installed."
+
+# ---------------------------------------------------------------------------
+# Step 3: enable I2C
+# ---------------------------------------------------------------------------
+REBOOT_NEEDED=false
+if [[ -e /dev/i2c-1 ]]; then
+  say "I2C is already enabled."
+elif command -v raspi-config >/dev/null 2>&1; then
+  say "Enabling I2C with raspi-config..."
+  sudo raspi-config nonint do_i2c 0
+else
+  CONFIG=""
+  for c in /boot/firmware/config.txt /boot/config.txt; do
+    if [[ -f "${c}" ]]; then CONFIG="${c}"; break; fi
+  done
+  if [[ -z "${CONFIG}" ]]; then
+    say "WARNING: no boot config.txt found. Enable I2C manually, then restart ${SERVICE}."
+  else
+    if ! grep -Eq '^[[:space:]]*dtparam=([^#]*,)?i2c_arm=on' "${CONFIG}"; then
+      say "Enabling I2C in ${CONFIG}..."
+      echo "dtparam=i2c_arm=on" | sudo tee -a "${CONFIG}" >/dev/null
+    fi
+    echo "i2c-dev" | sudo tee /etc/modules-load.d/${APP}.conf >/dev/null
+    sudo modprobe i2c-dev 2>/dev/null || true
+  fi
+fi
+if [[ ! -e /dev/i2c-1 ]]; then
+  REBOOT_NEEDED=true
+fi
+getent group i2c >/dev/null 2>&1 || sudo groupadd --system i2c
+
+# ---------------------------------------------------------------------------
+# Step 4: install the program and its Python environment
+# ---------------------------------------------------------------------------
+say "Installing to ${INSTALL_DIR}..."
+sudo mkdir -p "${INSTALL_DIR}"
+if [[ ! -x "${INSTALL_DIR}/venv/bin/python" ]]; then
+  sudo python3 -m venv --system-site-packages "${INSTALL_DIR}/venv"
+fi
+sudo "${INSTALL_DIR}/venv/bin/python" -m pip install --quiet --disable-pip-version-check 'luma.oled>=3.13,<4'
+sudo "${INSTALL_DIR}/venv/bin/python" -c 'import PIL, luma.oled.device' \
+  || fail "The Python environment is missing the display libraries."
+
+sudo install -m 0755 "${STAGE}/oled.py" "${INSTALL_DIR}/oled.py"
+
+sed -e "s|__INSTALL_DIR__|${INSTALL_DIR}|g" -e "s|__USER__|${RUN_USER}|g" \
+  "${STAGE}/${SERVICE}" > "${STAGE}/${SERVICE}.out"
+sudo install -m 0644 "${STAGE}/${SERVICE}.out" "${UNIT_DIR}/${SERVICE}"
+
+# ---------------------------------------------------------------------------
+# Step 5: start it
+# ---------------------------------------------------------------------------
 sudo systemctl daemon-reload
-sudo systemctl enable "${SERVICE_NAME}"
-sudo systemctl restart "${SERVICE_NAME}"
+sudo systemctl enable "${SERVICE}"
+sudo systemctl restart "${SERVICE}"
 
-echo "[${APP_NAME}] Installation complete!"
-echo "[${APP_NAME}] Check status with: sudo systemctl status ${SERVICE_NAME} --no-pager"
-
-if [[ "${I2C_ENABLED_NOW}" == "true" ]]; then
-  echo "[${APP_NAME}] I²C was just enabled. If the display does not respond, reboot now:"
-  echo "  sudo reboot"
+say "Installed. The display runs as user '${RUN_USER}'."
+say "Status:  systemctl status ${SERVICE} --no-pager"
+say "Logs:    journalctl -u ${SERVICE} -n 20 --no-pager"
+if [[ "${REBOOT_NEEDED}" == "true" ]]; then
+  say "I2C was just enabled and is not active yet. Reboot to bring the display up:"
+  say "  sudo reboot"
 fi
