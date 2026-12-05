@@ -143,6 +143,7 @@ CREATED_VENV=false
 HAD_OLED=false
 HAD_UNIT=false
 WAS_ENABLED=false
+WAS_ENABLED_RUNTIME=false
 WAS_ACTIVE=false
 
 # Ask systemd for one property of the service. An answer is required: a failed
@@ -181,10 +182,13 @@ roll_back() {
       say "WARNING: the previous files could not all be restored, so the service was left as it is."
       ok=false
     else
+      # Start from "not enabled", then put back exactly the kind of
+      # enablement that was there (persistent, or for this boot only).
+      sudo systemctl disable "${SERVICE}" >/dev/null 2>&1 || ok=false
       if [[ "${WAS_ENABLED}" == "true" ]]; then
         sudo systemctl enable "${SERVICE}" >/dev/null 2>&1 || ok=false
-      else
-        sudo systemctl disable "${SERVICE}" >/dev/null 2>&1 || ok=false
+      elif [[ "${WAS_ENABLED_RUNTIME}" == "true" ]]; then
+        sudo systemctl enable --runtime "${SERVICE}" >/dev/null 2>&1 || ok=false
       fi
       if [[ "${WAS_ACTIVE}" == "true" ]]; then
         sudo systemctl restart "${SERVICE}" || ok=false
@@ -195,9 +199,13 @@ roll_back() {
   else
     # First install: stop the new service, and remove its files only once
     # systemd positively confirms it is no longer running.
-    sudo systemctl disable --now "${SERVICE}" >/dev/null 2>&1 || true
+    local disabled=true
+    sudo systemctl disable --now "${SERVICE}" >/dev/null 2>&1 || disabled=false
     if ! service_confirmed_stopped; then
       say "WARNING: could not confirm that ${SERVICE} has stopped, so its files were left in place."
+      ok=false
+    elif [[ "${disabled}" != "true" ]]; then
+      say "WARNING: could not switch off start-at-boot for ${SERVICE}, so its files were left in place."
       ok=false
     else
       sudo rm -f "${UNIT_DIR:?}/${SERVICE:?}" || ok=false
@@ -355,7 +363,15 @@ if [[ -f "${INSTALL_DIR}/oled.py" ]]; then
   cp "${INSTALL_DIR}/oled.py" "${STAGE}/previous-oled.py"
   HAD_OLED=true
 fi
-if [[ -f "${UNIT_DIR}/${SERVICE}" ]]; then
+if [[ -e "${UNIT_DIR}/${SERVICE}" || -L "${UNIT_DIR}/${SERVICE}" ]]; then
+  # The existing unit is saved so it can be put back if this upgrade fails.
+  # Only a plain, root-only file is trusted for that.
+  if [[ -L "${UNIT_DIR}/${SERVICE}" || ! -f "${UNIT_DIR}/${SERVICE}" ]] \
+     || [[ "$(stat -c '%u' "${UNIT_DIR}/${SERVICE}")" != "0" ]] \
+     || (( (8#$(stat -c '%a' "${UNIT_DIR}/${SERVICE}") & 8#022) != 0 )); then
+    fail "${UNIT_DIR}/${SERVICE} is not a plain file that only root can change.
+  Remove it (sudo systemctl disable --now ${SERVICE}; sudo rm ${UNIT_DIR}/${SERVICE}) and run this again."
+  fi
   cp "${UNIT_DIR}/${SERVICE}" "${STAGE}/previous.service"
   HAD_UNIT=true
   # The state to return to if this upgrade fails. It has to be known: a failed
@@ -364,7 +380,10 @@ if [[ -f "${UNIT_DIR}/${SERVICE}" ]]; then
     || fail "Could not read the current state of ${SERVICE} from systemd; the program and service were not changed."
   prev_active="$(unit_property ActiveState)" \
     || fail "Could not read the current state of ${SERVICE} from systemd; the program and service were not changed."
-  case "${prev_enabled}" in enabled|enabled-runtime) WAS_ENABLED=true ;; esac
+  case "${prev_enabled}" in
+    enabled) WAS_ENABLED=true ;;
+    enabled-runtime) WAS_ENABLED_RUNTIME=true ;;
+  esac
   case "${prev_active}" in active|activating|reloading) WAS_ACTIVE=true ;; esac
 fi
 
