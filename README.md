@@ -85,7 +85,7 @@ The settings are constants at the top of `/opt/5tratum-oled/oled.py`:
 |---|---|---|
 | `I2C_ADDR` | `0x3C` | I2C address of the panel |
 | `PAGE_SECONDS` | `8.0` | Seconds each page is shown |
-| `NIGHT_START_HOUR` / `NIGHT_END_HOUR` | `23` / `7` | Hours between which the display is dimmed |
+| `NIGHT_START_HOUR` / `NIGHT_END_HOUR` | `23` / `7` | Hours between which the display is dimmed (the range may cross midnight; equal values turn dimming off) |
 | `COINS` | BCH2, BCH, BTC, DGB, PPC, 5TRAT | Pools to poll and their local API addresses |
 | `TITLE` | `5TRATUMOS` | Heading on the main page |
 
@@ -111,7 +111,9 @@ or `./uninstall.sh` from a downloaded copy. This removes the service and the fil
 |---|---|
 | Blank screen | `i2cdetect -y 1` shows `3c`; wiring; reboot if I2C was only just enabled |
 | Garbled or shifted picture | The panel is probably an SH1106, not an SSD1306 |
-| Log says `display not ready at 0x3C` | The Pi cannot reach the panel; the script keeps retrying every 5 seconds |
+| Log says `display not answering at 0x3C` | The Pi cannot reach the panel. The script keeps checking for 5 minutes, then the service starts it again, so the display comes up by itself once the panel is reachable |
+| Log says `display write failed` | The panel dropped off the bus while running. The script exits and the service restarts it 5 seconds later with a fresh panel setup |
+| Service shows `failed` | It crashed 10 times within a minute and systemd stopped retrying. Read the log, fix the cause, then `sudo systemctl restart 5tratum-oled.service` |
 | No mining pages | A pool page only shows while that pool reports at least one worker |
 | Wi-Fi shows `--` | The Pi is on Ethernet, or `iw` could not read the link |
 

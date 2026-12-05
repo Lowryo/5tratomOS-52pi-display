@@ -14,13 +14,24 @@ set -euo pipefail
 
 APP="5tratum-oled"
 SERVICE="${APP}.service"
-INSTALL_DIR="${OLED_INSTALL_DIR:-/opt/${APP}}"
+DEFAULT_INSTALL_DIR="/opt/${APP}"
+INSTALL_DIR="${OLED_INSTALL_DIR:-${DEFAULT_INSTALL_DIR}}"
 UNIT_DIR="${OLED_UNIT_DIR:-/etc/systemd/system}"
 REPO_RAW="${OLED_REPO_RAW:-https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main}"
 FILES=(oled.py "${SERVICE}")
 
 say()  { echo "[${APP}] $*"; }
 fail() { echo "[${APP}] ERROR: $*" >&2; exit 1; }
+
+# Paths end up inside a systemd unit, so keep them to plain characters.
+SAFE_PATH='^/[A-Za-z0-9._/ -]*[A-Za-z0-9._-]$'
+[[ "${INSTALL_DIR}" =~ ${SAFE_PATH} ]] \
+  || fail "Install folder '${INSTALL_DIR}' must be an absolute path using only letters, digits, spaces and . _ - /"
+[[ "${UNIT_DIR}" =~ ${SAFE_PATH} ]] \
+  || fail "Unit folder '${UNIT_DIR}' must be an absolute path using only letters, digits, spaces and . _ - /"
+
+VENV="${INSTALL_DIR}/venv"
+VENV_MARK="${VENV}/.created-by-${APP}"
 
 # ---------------------------------------------------------------------------
 # Who will the display run as?
@@ -29,12 +40,14 @@ RUN_USER="${OLED_USER:-${SUDO_USER:-$(id -un)}}"
 if [[ "${RUN_USER}" == "root" ]]; then
   fail "Run this as your normal user, not root (or set OLED_USER=<user>)."
 fi
+[[ "${RUN_USER}" =~ ^[A-Za-z0-9._-]+$ ]] \
+  || fail "User name '${RUN_USER}' has characters this installer does not accept."
 id "${RUN_USER}" >/dev/null 2>&1 || fail "User '${RUN_USER}' does not exist."
 
 # ---------------------------------------------------------------------------
 # Refuse to run alongside another display service on the same panel
-# ---------------------------------------------------------------------------
 # (running now, or enabled and so able to start again later or at boot)
+# ---------------------------------------------------------------------------
 for other in oled.service 5tratom-display.service; do
   if systemctl is-active --quiet "${other}" 2>/dev/null \
      || systemctl is-enabled --quiet "${other}" 2>/dev/null; then
@@ -45,10 +58,18 @@ for other in oled.service 5tratom-display.service; do
 done
 
 # ---------------------------------------------------------------------------
+# Never take over a Python environment this installer did not create
+# ---------------------------------------------------------------------------
+if [[ -e "${VENV}" && ! -f "${VENV_MARK}" && "${INSTALL_DIR}" != "${DEFAULT_INSTALL_DIR}" ]]; then
+  fail "${VENV} already exists and was not created by this installer.
+  Choose a different folder with OLED_INSTALL_DIR=<folder>."
+fi
+
+# ---------------------------------------------------------------------------
 # Step 1: collect the files into a staging folder (nothing is installed yet)
 # ---------------------------------------------------------------------------
 STAGE="$(mktemp -d)"
-trap 'rm -rf "${STAGE}"' EXIT
+trap 'rm -rf "${STAGE:?}"' EXIT
 
 SRC_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
@@ -80,6 +101,21 @@ python3 -m py_compile "${STAGE}/oled.py" || fail "oled.py failed its syntax chec
 # ---------------------------------------------------------------------------
 # Step 3: enable I2C
 # ---------------------------------------------------------------------------
+# True when config.txt switches I2C on in a part of the file that always applies
+# (before any [section], or under [all]). A line inside another section, such
+# as [none] or a model filter, does not count.
+i2c_on_in_config() {
+  awk '
+    BEGIN { section = "all" }
+    /^[[:space:]]*\[/ {
+      line = $0; gsub(/[[:space:]]/, "", line)
+      section = tolower(substr(line, 2, length(line) - 2)); next
+    }
+    section == "all" && /^[[:space:]]*dtparam=([^#]*,)?i2c_arm=on/ { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$1"
+}
+
 REBOOT_NEEDED=false
 if [[ -e /dev/i2c-1 ]]; then
   say "I2C is already enabled."
@@ -94,11 +130,12 @@ else
   if [[ -z "${CONFIG}" ]]; then
     say "WARNING: no boot config.txt found. Enable I2C manually, then restart ${SERVICE}."
   else
-    if ! grep -Eq '^[[:space:]]*dtparam=([^#]*,)?i2c_arm=on' "${CONFIG}"; then
+    if ! i2c_on_in_config "${CONFIG}"; then
       say "Enabling I2C in ${CONFIG}..."
-      echo "dtparam=i2c_arm=on" | sudo tee -a "${CONFIG}" >/dev/null
+      # Written under [all] so an earlier [section] in the file cannot switch it off.
+      printf '\n[all]\ndtparam=i2c_arm=on\n' | sudo tee -a "${CONFIG}" >/dev/null
     fi
-    echo "i2c-dev" | sudo tee /etc/modules-load.d/${APP}.conf >/dev/null
+    echo "i2c-dev" | sudo tee "/etc/modules-load.d/${APP}.conf" >/dev/null
     sudo modprobe i2c-dev 2>/dev/null || true
   fi
 fi
@@ -112,15 +149,17 @@ getent group i2c >/dev/null 2>&1 || sudo groupadd --system i2c
 # ---------------------------------------------------------------------------
 say "Installing to ${INSTALL_DIR}..."
 sudo mkdir -p "${INSTALL_DIR}"
-if [[ ! -x "${INSTALL_DIR}/venv/bin/python" ]]; then
-  sudo python3 -m venv --system-site-packages "${INSTALL_DIR}/venv"
+if [[ ! -x "${VENV}/bin/python" ]]; then
+  sudo python3 -m venv --system-site-packages "${VENV}"
 fi
-sudo "${INSTALL_DIR}/venv/bin/python" -m pip install --quiet --disable-pip-version-check 'luma.oled>=3.13,<4'
-sudo "${INSTALL_DIR}/venv/bin/python" -c 'import PIL, luma.oled.device' \
+sudo touch "${VENV_MARK}"
+sudo "${VENV}/bin/python" -m pip install --quiet --disable-pip-version-check 'luma.oled>=3.13,<4'
+sudo "${VENV}/bin/python" -c 'import PIL, luma.oled.device' \
   || fail "The Python environment is missing the display libraries."
 
 sudo install -m 0755 "${STAGE}/oled.py" "${INSTALL_DIR}/oled.py"
 
+# INSTALL_DIR and RUN_USER were checked above, so they are safe to substitute.
 sed -e "s|__INSTALL_DIR__|${INSTALL_DIR}|g" -e "s|__USER__|${RUN_USER}|g" \
   "${STAGE}/${SERVICE}" > "${STAGE}/${SERVICE}.out"
 sudo install -m 0644 "${STAGE}/${SERVICE}.out" "${UNIT_DIR}/${SERVICE}"

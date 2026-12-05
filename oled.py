@@ -25,9 +25,8 @@ NIGHT_START_HOUR = 23
 NIGHT_END_HOUR = 7
 HTTP_TIMEOUT = 0.5
 MINING_POLL_SECONDS = 5.0
-NETWORK_POLL_SECONDS = 5.0
 INIT_RETRY_SECONDS = 5.0
-REINIT_AFTER_FAILS = 20
+INIT_WAIT_SECONDS = 300.0
 
 TITLE = "5TRATUMOS"
 
@@ -50,7 +49,10 @@ def load_font(size=12):
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ):
         if os.path.exists(p):
-            return ImageFont.truetype(p, size)
+            try:
+                return ImageFont.truetype(p, size)
+            except OSError:
+                continue
     return ImageFont.load_default()
 
 
@@ -74,16 +76,46 @@ def _on_term(signum, frame):
 
 
 signal.signal(signal.SIGTERM, _on_term)
+signal.signal(signal.SIGINT, _on_term)
+
+
+def give_up(msg):
+    """Log and exit non-zero. The service manager starts a fresh process, which
+    is the only way the panel gets its full setup again."""
+    print(f"oled: {msg}", file=sys.stderr, flush=True)
+    raise SystemExit(1)
 
 
 def init_device():
-    """Open the panel, waiting for it instead of crashing if I2C is not ready."""
+    """Open the panel, waiting up to INIT_WAIT_SECONDS for it to answer.
+
+    The bus is opened once and probed until the panel responds, and the driver
+    object is created only after that, so a missing panel leaves nothing behind
+    on each attempt. If the panel never answers, exit and let the service
+    restart the process.
+    """
+    deadline = time.monotonic() + INIT_WAIT_SECONDS
+    bus = None
     while True:
         try:
-            return ssd1306(i2c(port=1, address=I2C_ADDR), width=128, height=64)
+            if bus is None:
+                bus = i2c(port=1, address=I2C_ADDR)
+            bus.command(0xAE)  # "display off": harmless, and proves the panel answers
+            break
         except Exception as e:
-            log("init", f"display not ready at 0x{I2C_ADDR:02X} on i2c-1 ({e!r}); retrying")
+            log("init", f"display not answering at 0x{I2C_ADDR:02X} on i2c-1 ({e!r}); waiting")
+            if time.monotonic() >= deadline:
+                if bus is not None:
+                    try:
+                        bus.cleanup()
+                    except Exception:
+                        pass
+                give_up(f"no display after {INIT_WAIT_SECONDS:.0f} s; exiting so the service can start again")
             time.sleep(INIT_RETRY_SECONDS)
+    try:
+        return ssd1306(bus, width=128, height=64)
+    except Exception as e:
+        give_up(f"display setup failed ({e!r}); exiting so the service can start again")
 
 
 device = init_device()
@@ -106,6 +138,10 @@ def now_local():
 def is_night(dt=None) -> bool:
     dt = dt or now_local()
     h = dt.hour
+    if NIGHT_START_HOUR == NIGHT_END_HOUR:
+        return False
+    if NIGHT_START_HOUR < NIGHT_END_HOUR:
+        return NIGHT_START_HOUR <= h < NIGHT_END_HOUR
     return (h >= NIGHT_START_HOUR) or (h < NIGHT_END_HOUR)
 
 
@@ -161,6 +197,9 @@ def fmt_ls(seconds):
     return f"{s//3600}h"
 
 
+UNIT_MULTIPLIERS = {"": 1, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "P": 1e15, "E": 1e18}
+
+
 def compact_num(v, max_chars=6):
     if v is None:
         return "--"
@@ -171,13 +210,16 @@ def compact_num(v, max_chars=6):
         s2 = s.replace(" ", "").replace("/s", "")
         if any(u in s2.upper() for u in ("K", "M", "G", "T", "P")) and len(s2) <= max_chars:
             return s2[:max_chars]
-        m = re.search(r"([0-9]+(?:\.[0-9]+)?)", s2)
-        if not m:
-            return s2[:max_chars]
         try:
-            v = float(m.group(1))
-        except Exception:
-            return s2[:max_chars]
+            v = float(s2)  # plain or scientific notation
+        except ValueError:
+            m = re.search(r"([0-9]+(?:\.[0-9]+)?)([KMGTPE])?", s2, re.IGNORECASE)
+            if not m:
+                return s2[:max_chars]
+            try:
+                v = float(m.group(1)) * UNIT_MULTIPLIERS[(m.group(2) or "").upper()]
+            except Exception:
+                return s2[:max_chars]
     try:
         n = float(v)
     except Exception:
@@ -185,41 +227,38 @@ def compact_num(v, max_chars=6):
         return s[:max_chars] if s else "--"
     if n == 0:
         return "0"
-    suffixes = [("", 1), ("K", 1e3), ("M", 1e6), ("G", 1e9), ("T", 1e12), ("P", 1e15)]
     sign = "-" if n < 0 else ""
     n = abs(n)
-    suf = ""
-    scaled = n
-    for sfx, mult in suffixes:
+    units = list(UNIT_MULTIPLIERS.items())
+    idx = 0
+    for i, (_, mult) in enumerate(units):
         if n >= mult:
-            suf = sfx
-            scaled = n / mult
-    if scaled >= 100:
-        out = f"{scaled:.0f}"
-    elif scaled >= 10:
-        out = f"{scaled:.1f}".rstrip("0").rstrip(".")
-    else:
-        out = f"{scaled:.2f}".rstrip("0").rstrip(".")
-    out = f"{sign}{out}{suf}"
-    return out[:max_chars]
-
-
-_display_fails = 0
+            idx = i
+    # 999.96K would round up to "1000K"; show it in the next unit instead.
+    if round(n / units[idx][1]) >= 1000 and idx < len(units) - 1:
+        idx += 1
+    suf, mult = units[idx]
+    scaled = n / mult
+    # Use as many decimals as fit; drop decimals, never the unit.
+    out = ""
+    for decimals in (2, 1, 0):
+        num = f"{scaled:.{decimals}f}"
+        if decimals:
+            num = num.rstrip("0").rstrip(".")
+        out = f"{sign}{num}{suf}"
+        if len(out) <= max_chars:
+            return out
+    return out
 
 
 def safe_display():
-    global device, _display_fails
     try:
         device.display(img)
-        _display_fails = 0
     except Exception as e:
-        _display_fails += 1
-        log("display", f"display write failed ({e!r})")
-        time.sleep(0.15)
-        if _display_fails >= REINIT_AFTER_FAILS:
-            # The panel forgets its setup if it loses power; open it again.
-            _display_fails = 0
-            device = init_device()
+        # A panel that dropped off the bus comes back switched off and without
+        # its setup, and a frame write does not restore either. Start again
+        # from a fresh process instead of writing to a blank panel.
+        give_up(f"display write failed ({e!r}); exiting so the service can start again")
 
 
 def icon_ip(x, y):
@@ -286,18 +325,6 @@ def get_wifi_info():
             if m:
                 rate = m.group(1).replace(".0", "") + "M"
     return True, sig_dbm, rate, ssid
-
-
-_net_cache = {"at": None, "ip": "no-ip", "wifi": (False, None, "", "")}
-
-
-def get_network_snapshot():
-    now = time.monotonic()
-    if _net_cache["at"] is None or now - _net_cache["at"] >= NETWORK_POLL_SECONDS:
-        _net_cache["ip"] = get_ip()
-        _net_cache["wifi"] = get_wifi_info()
-        _net_cache["at"] = time.monotonic()
-    return _net_cache["ip"], _net_cache["wifi"]
 
 
 def age_from_timestamp(v):
@@ -450,7 +477,7 @@ def page_main(night, active):
 
 
 def page_network(night):
-    ip, (ok, sig_dbm, rate, ssid) = get_network_snapshot()
+    ip, (ok, sig_dbm, rate, ssid) = TELEMETRY.network
     bars = wifi_bars_from_dbm(sig_dbm)
     clear()
     center_text(0, "NETWORK", FONT)
@@ -663,6 +690,7 @@ class Telemetry:
     def __init__(self):
         self.active_coins = []
         self.mux_attack = None
+        self.network = ("no-ip", (False, None, "", ""))
         self.ready = threading.Event()
 
 
@@ -680,8 +708,11 @@ def poller():
             # keep the existing cached attack until its timer expires.
             if new_mux_attack is not None:
                 TELEMETRY.mux_attack = new_mux_attack if new_mux_attack else None
+            elif mux_remaining_seconds(TELEMETRY.mux_attack) <= 0:
+                TELEMETRY.mux_attack = None
 
             TELEMETRY.active_coins = get_active_coins()
+            TELEMETRY.network = (get_ip(), get_wifi_info())
         except Exception as e:
             log("poll", f"telemetry poll error ({e!r})")
         TELEMETRY.ready.set()
@@ -706,18 +737,14 @@ def main():
             active_coins = TELEMETRY.active_coins
             mux_attack = TELEMETRY.mux_attack
 
-            # Real MUX attacks temporarily take over the OLED.
-            if mux_attack is not None:
-                if mux_remaining_seconds(mux_attack) > 0:
-                    page_mux_attack(night, mux_attack)
-                    safe_display()
-                    time.sleep(REFRESH_NIGHT if night else REFRESH_DAY)
-                    continue
-
-                # Countdown reached zero locally: drop the cached attack
-                # (unless the poller has already replaced it).
-                if TELEMETRY.mux_attack is mux_attack:
-                    TELEMETRY.mux_attack = None
+            # Real MUX attacks temporarily take over the OLED until the
+            # countdown reaches zero locally. An expired snapshot is simply
+            # skipped here; only the poller writes TELEMETRY.
+            if mux_attack is not None and mux_remaining_seconds(mux_attack) > 0:
+                page_mux_attack(night, mux_attack)
+                safe_display()
+                time.sleep(REFRESH_NIGHT if night else REFRESH_DAY)
+                continue
 
             all_pages = ["main", "network"] + active_coins
 
