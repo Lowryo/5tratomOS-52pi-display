@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # uninstall.sh - remove the 5tratumOS OLED display service and its files.
+#
+# Removes only what install.sh put in place. Nothing is removed unless systemd
+# confirms the service is stopped.
 set -euo pipefail
 
 APP="5tratum-oled"
@@ -13,21 +16,35 @@ VENV_MARK="${VENV}/.created-by-${APP}"
 say()  { echo "[${APP}] $*"; }
 fail() { echo "[${APP}] ERROR: $*" >&2; exit 1; }
 
-SAFE_PATH='^/[A-Za-z0-9._/ -]*[A-Za-z0-9._-]$'
-[[ "${INSTALL_DIR}" =~ ${SAFE_PATH} ]] || fail "Install folder '${INSTALL_DIR}' is not a path this script accepts."
-[[ "${UNIT_DIR}" =~ ${SAFE_PATH} ]] || fail "Unit folder '${UNIT_DIR}' is not a path this script accepts."
+# Teardown does not write these paths into a unit, so any absolute path that an
+# earlier install could have used is accepted; only the filesystem root is not.
+[[ "${INSTALL_DIR}" == /* && "${INSTALL_DIR}" != "/" ]] || fail "Install folder '${INSTALL_DIR}' must be an absolute path."
+[[ "${UNIT_DIR}" == /* && "${UNIT_DIR}" != "/" ]] || fail "Unit folder '${UNIT_DIR}' must be an absolute path."
 
-# Stop the service first, and do not remove anything while it is still running.
-if [[ -f "${UNIT_DIR}/${SERVICE}" ]] || systemctl cat "${SERVICE}" >/dev/null 2>&1; then
+# Ask systemd about the service. An answer is required: a failed query is not
+# treated as "stopped".
+unit_property() {
+  local value
+  value="$(systemctl show --property="$1" --value "${SERVICE}" 2>/dev/null)" || return 1
+  [[ -n "${value}" ]] || return 1
+  echo "${value}"
+}
+
+load_state="$(unit_property LoadState)" \
+  || fail "Could not ask systemd about ${SERVICE}, so nothing was removed."
+
+if [[ "${load_state}" != "not-found" ]]; then
   say "Stopping ${SERVICE}..."
   sudo systemctl disable --now "${SERVICE}" \
     || say "WARNING: 'systemctl disable --now ${SERVICE}' reported a problem; checking the service state."
-  if systemctl is-active --quiet "${SERVICE}"; then
-    fail "${SERVICE} is still running, so nothing was removed. Stop it and run this again."
-  fi
-else
-  say "${SERVICE} is not installed; removing any leftover files."
 fi
+
+active_state="$(unit_property ActiveState)" \
+  || fail "Could not confirm that ${SERVICE} has stopped, so nothing was removed."
+case "${active_state}" in
+  inactive|failed) ;;
+  *) fail "${SERVICE} is still '${active_state}', so nothing was removed. Stop it and run this again." ;;
+esac
 
 sudo rm -f "${UNIT_DIR:?}/${SERVICE:?}" "/etc/modules-load.d/${APP:?}.conf"
 sudo systemctl daemon-reload
@@ -35,10 +52,14 @@ sudo systemctl daemon-reload
 # Remove only what the installer put there, then the folder itself if it is empty.
 sudo rm -f "${INSTALL_DIR:?}/oled.py"
 if [[ -d "${VENV}" ]]; then
-  if [[ -f "${VENV_MARK}" || "${INSTALL_DIR}" == "${DEFAULT_INSTALL_DIR}" ]]; then
+  if [[ -f "${VENV_MARK}" ]]; then
+    sudo rm -rf "${INSTALL_DIR:?}/venv"
+  elif [[ "${OLED_ADOPT_VENV:-0}" == "1" && -f "${VENV}/pyvenv.cfg" ]]; then
+    say "Removing ${VENV} because OLED_ADOPT_VENV=1 says it belongs to this program."
     sudo rm -rf "${INSTALL_DIR:?}/venv"
   else
-    say "${VENV} was not created by the installer, so it was left in place."
+    say "${VENV} carries no marker from the installer, so it was left in place."
+    say "If an earlier version of the installer created it, run this again with OLED_ADOPT_VENV=1 to remove it."
   fi
 fi
 if [[ -d "${INSTALL_DIR}/__pycache__" ]]; then

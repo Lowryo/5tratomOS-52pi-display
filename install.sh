@@ -4,8 +4,8 @@
 #
 # Two ways to run it:
 #   A) From a downloaded copy of this repository:   ./install.sh
-#   B) Straight from GitHub:
-#        curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main/install.sh | bash
+#   B) Straight from GitHub (pinned release):
+#        curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/v1.0.0/install.sh | bash
 #
 # Run it as your normal user (it uses sudo where needed), not as root.
 ###############################################################################
@@ -14,10 +14,21 @@ set -euo pipefail
 
 APP="5tratum-oled"
 SERVICE="${APP}.service"
+
+# The release this installer belongs to. In download mode the other files are
+# fetched from this tag and must match the checksums below, so everything that
+# gets installed is tied to this one script. tools/update-checksums.sh rewrites
+# the two SHA256 lines.
+RELEASE="v1.0.0"
+SHA256_OLED_PY="85a983d19c3954fdefe69d50154d0512b20a1b33823002eeee063020dedaf179"
+SHA256_SERVICE="53c822b0b01a1a43aa01981360dbea1f8d0890649a06b1e9e5abb13ec0eb1808"
+
 DEFAULT_INSTALL_DIR="/opt/${APP}"
 INSTALL_DIR="${OLED_INSTALL_DIR:-${DEFAULT_INSTALL_DIR}}"
 UNIT_DIR="${OLED_UNIT_DIR:-/etc/systemd/system}"
-REPO_RAW="${OLED_REPO_RAW:-https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main}"
+REPO_RAW="${OLED_REPO_RAW:-https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/${RELEASE}}"
+I2C_DEV="${OLED_I2C_DEV:-/dev/i2c-1}"
+START_WAIT="${OLED_START_WAIT:-8}"
 FILES=(oled.py "${SERVICE}")
 
 say()  { echo "[${APP}] $*"; }
@@ -33,6 +44,27 @@ SAFE_PATH='^/[A-Za-z0-9._/ -]*[A-Za-z0-9._-]$'
 VENV="${INSTALL_DIR}/venv"
 VENV_MARK="${VENV}/.created-by-${APP}"
 
+# Succeeds only when the path and every folder above it belong to root and
+# cannot be written by group or others. Files in such a place are safe to run
+# with sudo; anywhere else, another account could have swapped them.
+root_controlled() {
+  local p="$1" owner mode
+  while :; do
+    if [[ -e "${p}" ]]; then
+      owner="$(stat -Lc '%u' "${p}")"
+      mode="$(stat -Lc '%a' "${p}")"
+      if [[ "${owner}" != "0" ]]; then
+        echo "${p} is not owned by root"; return 1
+      fi
+      if (( (8#${mode} & 8#022) != 0 )); then
+        echo "${p} can be written by group or others"; return 1
+      fi
+    fi
+    [[ "${p}" == "/" ]] && break
+    p="$(dirname "${p}")"
+  done
+}
+
 # ---------------------------------------------------------------------------
 # Who will the display run as?
 # ---------------------------------------------------------------------------
@@ -46,7 +78,9 @@ id "${RUN_USER}" >/dev/null 2>&1 || fail "User '${RUN_USER}' does not exist."
 
 # ---------------------------------------------------------------------------
 # Refuse to run alongside another display service on the same panel
-# (running now, or enabled and so able to start again later or at boot)
+# (running now, or enabled and so able to start again later or at boot).
+# The installed unit also declares Conflicts= with these, so systemd keeps
+# them apart afterwards as well.
 # ---------------------------------------------------------------------------
 for other in oled.service 5tratom-display.service; do
   if systemctl is-active --quiet "${other}" 2>/dev/null \
@@ -58,19 +92,83 @@ for other in oled.service 5tratom-display.service; do
 done
 
 # ---------------------------------------------------------------------------
-# Never take over a Python environment this installer did not create
+# Only install into, and only run Python from, a place root controls
 # ---------------------------------------------------------------------------
-if [[ -e "${VENV}" && ! -f "${VENV_MARK}" && "${INSTALL_DIR}" != "${DEFAULT_INSTALL_DIR}" ]]; then
-  fail "${VENV} already exists and was not created by this installer.
-  Choose a different folder with OLED_INSTALL_DIR=<folder>."
+if ! reason="$(root_controlled "${INSTALL_DIR}")"; then
+  fail "Cannot install to ${INSTALL_DIR}: ${reason}.
+  Use a folder that only root can change, such as the default ${DEFAULT_INSTALL_DIR}."
+fi
+if ! reason="$(root_controlled "${UNIT_DIR}")"; then
+  fail "Cannot install the service into ${UNIT_DIR}: ${reason}."
+fi
+ADOPT_VENV=false
+if [[ -e "${VENV}" ]]; then
+  # The marker file is the only proof that this installer made the environment.
+  if [[ ! -f "${VENV_MARK}" ]]; then
+    if [[ "${OLED_ADOPT_VENV:-0}" == "1" && -f "${VENV}/pyvenv.cfg" ]]; then
+      say "Taking over ${VENV} because OLED_ADOPT_VENV=1 says it belongs to this program."
+      ADOPT_VENV=true
+    else
+      fail "${VENV} already exists and carries no marker from this installer.
+  If an earlier version of this installer created it, run again with OLED_ADOPT_VENV=1 to take it over.
+  Otherwise choose a different folder with OLED_INSTALL_DIR=<folder>."
+    fi
+  fi
+  foreign="$(sudo find "${VENV}" \( ! -user root -o \( ! -type l -perm /022 \) \) -print -quit)"
+  if [[ -n "${foreign}" ]]; then
+    fail "${VENV} contains files that are not root-only (for example ${foreign}).
+  Remove that folder or choose a different one with OLED_INSTALL_DIR=<folder>."
+  fi
 fi
 
 # ---------------------------------------------------------------------------
-# Step 1: collect the files into a staging folder (nothing is installed yet)
+# Staging folder, and putting things back if the install fails part-way
 # ---------------------------------------------------------------------------
 STAGE="$(mktemp -d)"
-trap 'rm -rf "${STAGE:?}"' EXIT
+CHANGED=false
+CREATED_DIR=false
+CREATED_VENV=false
+HAD_OLED=false
+HAD_UNIT=false
 
+finish() {
+  local code=$?
+  set +e
+  if [[ ${code} -ne 0 && "${CHANGED}" == "true" ]]; then
+    say "The install did not complete; putting things back as they were..."
+    if [[ "${HAD_UNIT}" == "true" ]]; then
+      sudo install -m 0644 "${STAGE}/previous.service" "${UNIT_DIR}/${SERVICE}"
+    else
+      sudo systemctl disable --now "${SERVICE}" >/dev/null 2>&1
+      sudo rm -f "${UNIT_DIR:?}/${SERVICE:?}"
+    fi
+    if [[ "${HAD_OLED}" == "true" ]]; then
+      sudo install -m 0755 "${STAGE}/previous-oled.py" "${INSTALL_DIR}/oled.py"
+    else
+      sudo rm -f "${INSTALL_DIR:?}/oled.py"
+    fi
+    if [[ "${CREATED_VENV}" == "true" ]]; then
+      sudo rm -rf "${INSTALL_DIR:?}/venv"
+    fi
+    if [[ "${CREATED_DIR}" == "true" ]]; then
+      sudo rmdir "${INSTALL_DIR}" 2>/dev/null
+    fi
+    sudo systemctl daemon-reload
+    if [[ "${HAD_UNIT}" == "true" ]]; then
+      sudo systemctl restart "${SERVICE}"
+      say "The previous version has been restored and restarted."
+    else
+      say "Nothing from this install was left behind."
+    fi
+  fi
+  rm -rf "${STAGE:?}"
+  exit "${code}"
+}
+trap finish EXIT
+
+# ---------------------------------------------------------------------------
+# Step 1: collect the files into the staging folder (nothing is installed yet)
+# ---------------------------------------------------------------------------
 SRC_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -80,12 +178,17 @@ if [[ -n "${SRC_DIR}" && -f "${SRC_DIR}/oled.py" && -f "${SRC_DIR}/${SERVICE}" ]
   say "Using the files next to install.sh (${SRC_DIR})"
   for f in "${FILES[@]}"; do cp "${SRC_DIR}/${f}" "${STAGE}/${f}"; done
 else
-  say "Downloading files from GitHub..."
+  say "Downloading release ${RELEASE} from GitHub..."
   command -v curl >/dev/null 2>&1 || fail "curl is not installed (sudo apt-get install curl)."
   for f in "${FILES[@]}"; do
     curl -fsSL "${REPO_RAW}/${f}" -o "${STAGE}/${f}" || fail "Could not download ${f}."
-    [[ -s "${STAGE}/${f}" ]] || fail "Downloaded ${f} is empty."
   done
+  printf '%s  %s\n%s  %s\n' \
+    "${SHA256_OLED_PY}" "${STAGE}/oled.py" \
+    "${SHA256_SERVICE}" "${STAGE}/${SERVICE}" > "${STAGE}/SHA256SUMS"
+  sha256sum --check --quiet "${STAGE}/SHA256SUMS" \
+    || fail "A downloaded file does not match release ${RELEASE}; nothing was installed."
+  say "Downloaded files match release ${RELEASE}."
 fi
 
 # ---------------------------------------------------------------------------
@@ -116,8 +219,7 @@ i2c_on_in_config() {
   ' "$1"
 }
 
-REBOOT_NEEDED=false
-if [[ -e /dev/i2c-1 ]]; then
+if [[ -e "${I2C_DEV}" ]]; then
   say "I2C is already enabled."
 elif command -v raspi-config >/dev/null 2>&1; then
   say "Enabling I2C with raspi-config..."
@@ -139,20 +241,52 @@ else
     sudo modprobe i2c-dev 2>/dev/null || true
   fi
 fi
-if [[ ! -e /dev/i2c-1 ]]; then
-  REBOOT_NEEDED=true
-fi
 getent group i2c >/dev/null 2>&1 || sudo groupadd --system i2c
+
+# Is the panel there? (A quick address check; it does not change the display.)
+PANEL="unknown"
+if [[ ! -e "${I2C_DEV}" ]]; then
+  PANEL="no-bus"
+elif command -v i2cdetect >/dev/null 2>&1; then
+  if sudo i2cdetect -y 1 0x3c 0x3c 2>/dev/null | grep -Eq '^30:.*(3c|UU)'; then
+    PANEL="found"
+  else
+    PANEL="missing"
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # Step 4: install the program and its Python environment
 # ---------------------------------------------------------------------------
 say "Installing to ${INSTALL_DIR}..."
-sudo mkdir -p "${INSTALL_DIR}"
+if [[ -f "${INSTALL_DIR}/oled.py" ]]; then
+  cp "${INSTALL_DIR}/oled.py" "${STAGE}/previous-oled.py"
+  HAD_OLED=true
+fi
+if [[ -f "${UNIT_DIR}/${SERVICE}" ]]; then
+  cp "${UNIT_DIR}/${SERVICE}" "${STAGE}/previous.service"
+  HAD_UNIT=true
+fi
+
+CHANGED=true
+if [[ ! -d "${INSTALL_DIR}" ]]; then
+  CREATED_DIR=true
+  sudo mkdir -p "${INSTALL_DIR}"
+fi
+if ! reason="$(root_controlled "${INSTALL_DIR}")"; then
+  fail "Cannot install to ${INSTALL_DIR}: ${reason}."
+fi
+if [[ "${ADOPT_VENV}" == "true" ]]; then
+  sudo touch "${VENV_MARK}"
+fi
 if [[ ! -x "${VENV}/bin/python" ]]; then
+  # The marker goes in before the environment is built, so an interrupted
+  # install leaves a folder this installer still recognises as its own.
+  CREATED_VENV=true
+  sudo mkdir -p "${VENV}"
+  sudo touch "${VENV_MARK}"
   sudo python3 -m venv --system-site-packages "${VENV}"
 fi
-sudo touch "${VENV_MARK}"
 sudo "${VENV}/bin/python" -m pip install --quiet --disable-pip-version-check 'luma.oled>=3.13,<4'
 sudo "${VENV}/bin/python" -c 'import PIL, luma.oled.device' \
   || fail "The Python environment is missing the display libraries."
@@ -165,16 +299,31 @@ sed -e "s|__INSTALL_DIR__|${INSTALL_DIR}|g" -e "s|__USER__|${RUN_USER}|g" \
 sudo install -m 0644 "${STAGE}/${SERVICE}.out" "${UNIT_DIR}/${SERVICE}"
 
 # ---------------------------------------------------------------------------
-# Step 5: start it
+# Step 5: start it, and make sure it stays up
 # ---------------------------------------------------------------------------
 sudo systemctl daemon-reload
 sudo systemctl enable "${SERVICE}"
 sudo systemctl restart "${SERVICE}"
 
-say "Installed. The display runs as user '${RUN_USER}'."
+say "Checking that the service stays running..."
+sleep "${START_WAIT}"
+if ! systemctl is-active --quiet "${SERVICE}"; then
+  sudo journalctl -u "${SERVICE}" -n 15 --no-pager 2>/dev/null || true
+  fail "${SERVICE} did not stay running (its last log lines are above)."
+fi
+
+say "Installed. The service is running as user '${RUN_USER}'."
+case "${PANEL}" in
+  found)
+    say "The panel answered at 0x3C, so the display should be showing now." ;;
+  missing)
+    say "WARNING: no panel answered at 0x3C. Check the wiring and that it is an SSD1306."
+    say "The service keeps looking for it, so the display will start once the panel is reachable." ;;
+  no-bus)
+    say "I2C was just enabled and is not active yet. Reboot to bring the display up:"
+    say "  sudo reboot" ;;
+  *)
+    say "Could not check for the panel; look at the display to confirm it is working." ;;
+esac
 say "Status:  systemctl status ${SERVICE} --no-pager"
 say "Logs:    journalctl -u ${SERVICE} -n 20 --no-pager"
-if [[ "${REBOOT_NEEDED}" == "true" ]]; then
-  say "I2C was just enabled and is not active yet. Reboot to bring the display up:"
-  say "  sudo reboot"
-fi

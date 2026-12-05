@@ -4,6 +4,7 @@ import re
 import sys
 import time
 import json
+import math
 import datetime
 import signal
 import subprocess
@@ -23,7 +24,9 @@ REFRESH_DAY = 0.75
 REFRESH_NIGHT = 1.6
 NIGHT_START_HOUR = 23
 NIGHT_END_HOUR = 7
-HTTP_TIMEOUT = 0.5
+HTTP_TIMEOUT = 0.5          # per socket operation, pool APIs
+HTTP_TOTAL_SECONDS = 2.0    # whole request, pool APIs
+HTTP_MAX_BYTES = 1_000_000  # largest reply accepted
 MINING_POLL_SECONDS = 5.0
 INIT_RETRY_SECONDS = 5.0
 INIT_WAIT_SECONDS = 300.0
@@ -225,6 +228,8 @@ def compact_num(v, max_chars=6):
     except Exception:
         s = str(v).strip()
         return s[:max_chars] if s else "--"
+    if not math.isfinite(n):
+        return "--"
     if n == 0:
         return "0"
     sign = "-" if n < 0 else ""
@@ -346,12 +351,29 @@ def age_from_timestamp(v):
     return None
 
 
-def http_get_json(url: str):
+def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user_agent="oled"):
+    """GET url and parse the JSON reply; None on any failure.
+
+    `timeout` bounds each socket operation and `total` bounds the whole
+    request, so a server that keeps trickling data cannot hold a poller up.
+    """
+    deadline = time.monotonic() + total
     try:
-        req = Request(url, headers={"User-Agent": "oled", "Accept": "application/json"})
-        with urlopen(req, timeout=HTTP_TIMEOUT) as r:
-            raw = r.read().decode("utf-8", errors="ignore")
-        return json.loads(raw)
+        req = Request(url, headers={"User-Agent": user_agent, "Accept": "application/json"})
+        chunks = []
+        size = 0
+        with urlopen(req, timeout=timeout) as r:
+            while True:
+                if time.monotonic() > deadline:
+                    return None
+                chunk = r.read1(65536)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > HTTP_MAX_BYTES:
+                    return None
+                chunks.append(chunk)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
     except (URLError, HTTPError, SocketTimeout, TimeoutError, OSError, json.JSONDecodeError):
         return None
     except Exception:
@@ -501,6 +523,9 @@ def page_network(night):
 # 5tratMux live attack telemetry
 # ----------------------------
 MUX_STATUS_URL = "http://127.0.0.1:21222/api/status?compact=1"
+MUX_POLL_SECONDS = 5.0
+MUX_HTTP_TIMEOUT = 1.5
+MUX_HTTP_TOTAL_SECONDS = 3.0
 
 MUX_COIN_NAMES = {
     "5tratsmack": "5TRAT",
@@ -525,35 +550,25 @@ def fetch_mux_attack():
       {}    = valid response, no active attack
       None  = API/network failure
     """
-    try:
-        req = Request(
-            MUX_STATUS_URL,
-            headers={
-                "User-Agent": "5tratum-oled",
-                "Accept": "application/json",
-            },
-        )
+    payload = http_get_json(
+        MUX_STATUS_URL,
+        timeout=MUX_HTTP_TIMEOUT,
+        total=MUX_HTTP_TOTAL_SECONDS,
+        user_agent="5tratum-oled",
+    )
 
-        with urlopen(req, timeout=1.5) as r:
-            raw = r.read().decode("utf-8", errors="ignore")
-
-        payload = json.loads(raw)
-
-        if not isinstance(payload, dict):
-            return None
-
-        attack = payload.get("aiAttack")
-
-        if not isinstance(attack, dict):
-            return {}
-
-        if not attack.get("active"):
-            return {}
-
-        return attack
-
-    except Exception:
+    if not isinstance(payload, dict):
         return None
+
+    attack = payload.get("aiAttack")
+
+    if not isinstance(attack, dict):
+        return {}
+
+    if not attack.get("active"):
+        return {}
+
+    return attack
 
 
 def mux_remaining_seconds(attack):
@@ -685,45 +700,59 @@ def page_mining(night, coin_name, mcache):
 
 
 class Telemetry:
-    """Latest poll results. The poller swaps whole objects in; the render loop only reads."""
+    """Latest poll results. Each field has exactly one writer (its poller thread),
+    which swaps whole objects in; the render loop only reads."""
 
     def __init__(self):
-        self.active_coins = []
-        self.mux_attack = None
-        self.network = ("no-ip", (False, None, "", ""))
-        self.ready = threading.Event()
+        self.active_coins = []                            # written by poll_pools
+        self.network = ("no-ip", (False, None, "", ""))   # written by poll_pools
+        self.mux_attack = None                            # written by poll_mux
+        self.pools_ready = threading.Event()
+        self.mux_ready = threading.Event()
 
 
 TELEMETRY = Telemetry()
 
 
-def poller():
-    """Poll 5tratMux and the pool APIs off the render loop, so a slow or dead API cannot freeze the display."""
+def poll_mux():
+    new_mux_attack = fetch_mux_attack()
+
+    # None means communication error:
+    # keep the existing cached attack until its timer expires.
+    if new_mux_attack is not None:
+        TELEMETRY.mux_attack = new_mux_attack if new_mux_attack else None
+    elif mux_remaining_seconds(TELEMETRY.mux_attack) <= 0:
+        TELEMETRY.mux_attack = None
+
+
+def poll_pools():
+    TELEMETRY.active_coins = get_active_coins()
+    TELEMETRY.network = (get_ip(), get_wifi_info())
+
+
+def poll_forever(name, interval, step, ready):
+    """Run `step` every `interval` seconds on its own thread. 5tratMux and the
+    pool APIs each get one, so a slow pool cannot delay attack updates, and
+    neither can freeze the display."""
     while True:
         started = time.monotonic()
         try:
-            new_mux_attack = fetch_mux_attack()
-
-            # None means communication error:
-            # keep the existing cached attack until its timer expires.
-            if new_mux_attack is not None:
-                TELEMETRY.mux_attack = new_mux_attack if new_mux_attack else None
-            elif mux_remaining_seconds(TELEMETRY.mux_attack) <= 0:
-                TELEMETRY.mux_attack = None
-
-            TELEMETRY.active_coins = get_active_coins()
-            TELEMETRY.network = (get_ip(), get_wifi_info())
+            step()
         except Exception as e:
-            log("poll", f"telemetry poll error ({e!r})")
-        TELEMETRY.ready.set()
-        time.sleep(max(0.5, MINING_POLL_SECONDS - (time.monotonic() - started)))
+            log(name, f"{name} poll error ({e!r})")
+        ready.set()
+        time.sleep(max(0.5, interval - (time.monotonic() - started)))
 
 
 def main():
-    threading.Thread(target=poller, name="poller", daemon=True).start()
+    threading.Thread(target=poll_forever, name="poll-mux", daemon=True,
+                     args=("mux", MUX_POLL_SECONDS, poll_mux, TELEMETRY.mux_ready)).start()
+    threading.Thread(target=poll_forever, name="poll-pools", daemon=True,
+                     args=("pools", MINING_POLL_SECONDS, poll_pools, TELEMETRY.pools_ready)).start()
     boot_animation()
-    # Give the first poll a moment so the first page is not a false "No active miner".
-    TELEMETRY.ready.wait(timeout=4.0)
+    # Give the first polls a moment so the first page is not a false "No active miner".
+    TELEMETRY.pools_ready.wait(timeout=4.0)
+    TELEMETRY.mux_ready.wait(timeout=1.0)
 
     page_idx = 0
     page_started = time.monotonic()
@@ -739,7 +768,7 @@ def main():
 
             # Real MUX attacks temporarily take over the OLED until the
             # countdown reaches zero locally. An expired snapshot is simply
-            # skipped here; only the poller writes TELEMETRY.
+            # skipped here; only the poller threads write TELEMETRY.
             if mux_attack is not None and mux_remaining_seconds(mux_attack) > 0:
                 page_mux_attack(night, mux_attack)
                 safe_display()

@@ -1,6 +1,9 @@
 [Unit]
 Description=5tratumOS OLED display
 After=network.target
+# Only one program may drive the panel: starting this unit stops the older
+# display services, and starting one of them stops this unit.
+Conflicts=oled.service 5tratom-display.service
 # A process that keeps failing straight away ends in a failed state for
 # diagnosis. Waiting for a missing panel restarts far more slowly than this
 # limit (see INIT_WAIT_SECONDS in oled.py), so that case keeps retrying.
