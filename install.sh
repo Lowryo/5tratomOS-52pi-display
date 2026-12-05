@@ -41,6 +41,8 @@ SAFE_PATH='^/[A-Za-z0-9._/ -]*[A-Za-z0-9._-]$'
 [[ "${UNIT_DIR}" =~ ${SAFE_PATH} ]] \
   || fail "Unit folder '${UNIT_DIR}' must be an absolute path using only letters, digits, spaces and . _ - /"
 
+[[ "${START_WAIT}" =~ ^[0-9]+$ ]] || fail "OLED_START_WAIT must be a whole number of seconds."
+
 VENV="${INSTALL_DIR}/venv"
 VENV_MARK="${VENV}/.created-by-${APP}"
 
@@ -107,6 +109,9 @@ if ! reason="$(root_controlled "${UNIT_DIR}")"; then
   fail "Cannot install the service into ${UNIT_DIR}: ${reason}."
 fi
 ADOPT_VENV=false
+if [[ -L "${VENV}" ]]; then
+  fail "${VENV} is a symbolic link. The Python environment must be a real folder inside ${INSTALL_DIR}."
+fi
 if [[ -e "${VENV}" ]]; then
   # The marker file is the only proof that this installer made the environment.
   if [[ ! -f "${VENV_MARK}" ]]; then
@@ -353,8 +358,14 @@ fi
 if [[ -f "${UNIT_DIR}/${SERVICE}" ]]; then
   cp "${UNIT_DIR}/${SERVICE}" "${STAGE}/previous.service"
   HAD_UNIT=true
-  if systemctl is-enabled --quiet "${SERVICE}" 2>/dev/null; then WAS_ENABLED=true; fi
-  if systemctl is-active --quiet "${SERVICE}" 2>/dev/null; then WAS_ACTIVE=true; fi
+  # The state to return to if this upgrade fails. It has to be known: a failed
+  # query must not be mistaken for "disabled" or "stopped".
+  prev_enabled="$(unit_property UnitFileState)" \
+    || fail "Could not read the current state of ${SERVICE} from systemd; the program and service were not changed."
+  prev_active="$(unit_property ActiveState)" \
+    || fail "Could not read the current state of ${SERVICE} from systemd; the program and service were not changed."
+  case "${prev_enabled}" in enabled|enabled-runtime) WAS_ENABLED=true ;; esac
+  case "${prev_active}" in active|activating|reloading) WAS_ACTIVE=true ;; esac
 fi
 
 CHANGED=true
