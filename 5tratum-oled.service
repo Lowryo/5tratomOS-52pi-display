@@ -1,0 +1,15 @@
+[Unit]
+Description=5tratumOS OLED display
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=__INSTALL_DIR__/venv/bin/python __INSTALL_DIR__/oled.py
+WorkingDirectory=__INSTALL_DIR__
+User=__USER__
+SupplementaryGroups=i2c
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
