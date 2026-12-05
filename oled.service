@@ -1,0 +1,16 @@
+[Unit]
+Description=OLED Display Service
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 /home/zoranite/oled.py
+WorkingDirectory=/home/zoranite
+StandardOutput=inherit
+StandardError=inherit
+Restart=always
+RestartSec=5
+User=zoranite
+
+[Install]
+WantedBy=multi-user.target
