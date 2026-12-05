@@ -60,7 +60,7 @@ The installer:
 
 If I2C had to be enabled, reboot once when the installer tells you to.
 
-If another display service is already running (`oled.service` or the older `5tratom-display.service`), the installer stops and tells you how to disable it first. Two programs must not write to the same panel.
+If another display service is running or enabled (`oled.service` or the older `5tratom-display.service`), the installer stops and tells you how to disable it first. Two programs must not write to the same panel.
 
 ## Check it is running
 
@@ -103,7 +103,7 @@ Running the installer again replaces `oled.py`, so keep a note of any changes yo
 curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main/uninstall.sh | bash
 ```
 
-or `./uninstall.sh` from a downloaded copy. This removes the service and `/opt/5tratum-oled`. I2C is left enabled.
+or `./uninstall.sh` from a downloaded copy. This removes the service and the files the installer put in `/opt/5tratum-oled`. I2C is left enabled.
 
 ## Troubleshooting
 

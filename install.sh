@@ -34,9 +34,11 @@ id "${RUN_USER}" >/dev/null 2>&1 || fail "User '${RUN_USER}' does not exist."
 # ---------------------------------------------------------------------------
 # Refuse to run alongside another display service on the same panel
 # ---------------------------------------------------------------------------
+# (running now, or enabled and so able to start again later or at boot)
 for other in oled.service 5tratom-display.service; do
-  if systemctl is-active --quiet "${other}" 2>/dev/null; then
-    fail "${other} is already driving the display. Stop it first:
+  if systemctl is-active --quiet "${other}" 2>/dev/null \
+     || systemctl is-enabled --quiet "${other}" 2>/dev/null; then
+    fail "${other} is set up to drive the display. Turn it off first:
     sudo systemctl disable --now ${other}
   then run this installer again."
   fi
