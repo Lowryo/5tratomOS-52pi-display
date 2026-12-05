@@ -1,10 +1,18 @@
 [Unit]
 Description=5tratumOS OLED display
-After=network.target
-StartLimitIntervalSec=0
+# Only one program may drive the panel: starting this unit stops the older
+# display services, and starting one of them stops this unit. Listing them in
+# After= as well makes systemd finish stopping them before this unit starts.
+Conflicts=oled.service 5tratom-display.service
+After=network.target oled.service 5tratom-display.service
+# A process that keeps failing straight away ends in a failed state for
+# diagnosis. Waiting for a missing panel restarts far more slowly than this
+# limit (see INIT_WAIT_SECONDS in oled.py), so that case keeps retrying.
+StartLimitIntervalSec=60
+StartLimitBurst=10
 
 [Service]
-ExecStart=__INSTALL_DIR__/venv/bin/python __INSTALL_DIR__/oled.py
+ExecStart="__INSTALL_DIR__/venv/bin/python" "__INSTALL_DIR__/oled.py"
 WorkingDirectory=__INSTALL_DIR__
 User=__USER__
 SupplementaryGroups=i2c

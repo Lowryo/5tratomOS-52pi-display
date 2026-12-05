@@ -4,6 +4,7 @@ import re
 import sys
 import time
 import json
+import math
 import datetime
 import signal
 import subprocess
@@ -23,11 +24,13 @@ REFRESH_DAY = 0.75
 REFRESH_NIGHT = 1.6
 NIGHT_START_HOUR = 23
 NIGHT_END_HOUR = 7
-HTTP_TIMEOUT = 0.5
+HTTP_TIMEOUT = 0.5          # per socket operation, pool APIs
+HTTP_TOTAL_SECONDS = 2.0    # whole request, pool APIs
+HTTP_MAX_BYTES = 1_000_000  # largest reply accepted
 MINING_POLL_SECONDS = 5.0
 NETWORK_POLL_SECONDS = 5.0
 INIT_RETRY_SECONDS = 5.0
-REINIT_AFTER_FAILS = 20
+INIT_WAIT_SECONDS = 300.0
 
 TITLE = "5TRATUMOS"
 
@@ -50,7 +53,10 @@ def load_font(size=12):
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ):
         if os.path.exists(p):
-            return ImageFont.truetype(p, size)
+            try:
+                return ImageFont.truetype(p, size)
+            except OSError:
+                continue
     return ImageFont.load_default()
 
 
@@ -74,16 +80,46 @@ def _on_term(signum, frame):
 
 
 signal.signal(signal.SIGTERM, _on_term)
+signal.signal(signal.SIGINT, _on_term)
+
+
+def give_up(msg):
+    """Log and exit non-zero. The service manager starts a fresh process, which
+    is the only way the panel gets its full setup again."""
+    print(f"oled: {msg}", file=sys.stderr, flush=True)
+    raise SystemExit(1)
 
 
 def init_device():
-    """Open the panel, waiting for it instead of crashing if I2C is not ready."""
+    """Open the panel, waiting up to INIT_WAIT_SECONDS for it to answer.
+
+    The bus is opened once and probed until the panel responds, and the driver
+    object is created only after that, so a missing panel leaves nothing behind
+    on each attempt. If the panel never answers, exit and let the service
+    restart the process.
+    """
+    deadline = time.monotonic() + INIT_WAIT_SECONDS
+    bus = None
     while True:
         try:
-            return ssd1306(i2c(port=1, address=I2C_ADDR), width=128, height=64)
+            if bus is None:
+                bus = i2c(port=1, address=I2C_ADDR)
+            bus.command(0xAE)  # "display off": harmless, and proves the panel answers
+            break
         except Exception as e:
-            log("init", f"display not ready at 0x{I2C_ADDR:02X} on i2c-1 ({e!r}); retrying")
+            log("init", f"display not answering at 0x{I2C_ADDR:02X} on i2c-1 ({e!r}); waiting")
+            if time.monotonic() >= deadline:
+                if bus is not None:
+                    try:
+                        bus.cleanup()
+                    except Exception:
+                        pass
+                give_up(f"no display after {INIT_WAIT_SECONDS:.0f} s; exiting so the service can start again")
             time.sleep(INIT_RETRY_SECONDS)
+    try:
+        return ssd1306(bus, width=128, height=64)
+    except Exception as e:
+        give_up(f"display setup failed ({e!r}); exiting so the service can start again")
 
 
 device = init_device()
@@ -106,6 +142,10 @@ def now_local():
 def is_night(dt=None) -> bool:
     dt = dt or now_local()
     h = dt.hour
+    if NIGHT_START_HOUR == NIGHT_END_HOUR:
+        return False
+    if NIGHT_START_HOUR < NIGHT_END_HOUR:
+        return NIGHT_START_HOUR <= h < NIGHT_END_HOUR
     return (h >= NIGHT_START_HOUR) or (h < NIGHT_END_HOUR)
 
 
@@ -161,6 +201,9 @@ def fmt_ls(seconds):
     return f"{s//3600}h"
 
 
+UNIT_MULTIPLIERS = {"": 1, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "P": 1e15, "E": 1e18}
+
+
 def compact_num(v, max_chars=6):
     if v is None:
         return "--"
@@ -171,55 +214,57 @@ def compact_num(v, max_chars=6):
         s2 = s.replace(" ", "").replace("/s", "")
         if any(u in s2.upper() for u in ("K", "M", "G", "T", "P")) and len(s2) <= max_chars:
             return s2[:max_chars]
-        m = re.search(r"([0-9]+(?:\.[0-9]+)?)", s2)
-        if not m:
-            return s2[:max_chars]
         try:
-            v = float(m.group(1))
-        except Exception:
-            return s2[:max_chars]
+            v = float(s2)  # plain or scientific notation
+        except ValueError:
+            m = re.search(r"([0-9]+(?:\.[0-9]+)?)([KMGTPE])?", s2, re.IGNORECASE)
+            if not m:
+                return s2[:max_chars]
+            try:
+                v = float(m.group(1)) * UNIT_MULTIPLIERS[(m.group(2) or "").upper()]
+            except Exception:
+                return s2[:max_chars]
     try:
         n = float(v)
     except Exception:
         s = str(v).strip()
         return s[:max_chars] if s else "--"
+    if not math.isfinite(n):
+        return "--"
     if n == 0:
         return "0"
-    suffixes = [("", 1), ("K", 1e3), ("M", 1e6), ("G", 1e9), ("T", 1e12), ("P", 1e15)]
     sign = "-" if n < 0 else ""
     n = abs(n)
-    suf = ""
-    scaled = n
-    for sfx, mult in suffixes:
+    units = list(UNIT_MULTIPLIERS.items())
+    idx = 0
+    for i, (_, mult) in enumerate(units):
         if n >= mult:
-            suf = sfx
-            scaled = n / mult
-    if scaled >= 100:
-        out = f"{scaled:.0f}"
-    elif scaled >= 10:
-        out = f"{scaled:.1f}".rstrip("0").rstrip(".")
-    else:
-        out = f"{scaled:.2f}".rstrip("0").rstrip(".")
-    out = f"{sign}{out}{suf}"
-    return out[:max_chars]
-
-
-_display_fails = 0
+            idx = i
+    # 999.96K would round up to "1000K"; show it in the next unit instead.
+    if round(n / units[idx][1]) >= 1000 and idx < len(units) - 1:
+        idx += 1
+    suf, mult = units[idx]
+    scaled = n / mult
+    # Use as many decimals as fit; drop decimals, never the unit.
+    out = ""
+    for decimals in (2, 1, 0):
+        num = f"{scaled:.{decimals}f}"
+        if decimals:
+            num = num.rstrip("0").rstrip(".")
+        out = f"{sign}{num}{suf}"
+        if len(out) <= max_chars:
+            return out
+    return out
 
 
 def safe_display():
-    global device, _display_fails
     try:
         device.display(img)
-        _display_fails = 0
     except Exception as e:
-        _display_fails += 1
-        log("display", f"display write failed ({e!r})")
-        time.sleep(0.15)
-        if _display_fails >= REINIT_AFTER_FAILS:
-            # The panel forgets its setup if it loses power; open it again.
-            _display_fails = 0
-            device = init_device()
+        # A panel that dropped off the bus comes back switched off and without
+        # its setup, and a frame write does not restore either. Start again
+        # from a fresh process instead of writing to a blank panel.
+        give_up(f"display write failed ({e!r}); exiting so the service can start again")
 
 
 def icon_ip(x, y):
@@ -288,18 +333,6 @@ def get_wifi_info():
     return True, sig_dbm, rate, ssid
 
 
-_net_cache = {"at": None, "ip": "no-ip", "wifi": (False, None, "", "")}
-
-
-def get_network_snapshot():
-    now = time.monotonic()
-    if _net_cache["at"] is None or now - _net_cache["at"] >= NETWORK_POLL_SECONDS:
-        _net_cache["ip"] = get_ip()
-        _net_cache["wifi"] = get_wifi_info()
-        _net_cache["at"] = time.monotonic()
-    return _net_cache["ip"], _net_cache["wifi"]
-
-
 def age_from_timestamp(v):
     """Seconds since timestamp v (epoch s or ms, or ISO-8601 text); None if unreadable."""
     try:
@@ -319,12 +352,29 @@ def age_from_timestamp(v):
     return None
 
 
-def http_get_json(url: str):
+def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user_agent="oled"):
+    """GET url and parse the JSON reply; None on any failure.
+
+    `timeout` bounds each socket operation and `total` bounds the whole
+    request, so a server that keeps trickling data cannot hold a poller up.
+    """
+    deadline = time.monotonic() + total
     try:
-        req = Request(url, headers={"User-Agent": "oled", "Accept": "application/json"})
-        with urlopen(req, timeout=HTTP_TIMEOUT) as r:
-            raw = r.read().decode("utf-8", errors="ignore")
-        return json.loads(raw)
+        req = Request(url, headers={"User-Agent": user_agent, "Accept": "application/json"})
+        chunks = []
+        size = 0
+        with urlopen(req, timeout=timeout) as r:
+            while True:
+                if time.monotonic() > deadline:
+                    return None
+                chunk = r.read1(65536)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > HTTP_MAX_BYTES:
+                    return None
+                chunks.append(chunk)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
     except (URLError, HTTPError, SocketTimeout, TimeoutError, OSError, json.JSONDecodeError):
         return None
     except Exception:
@@ -450,7 +500,7 @@ def page_main(night, active):
 
 
 def page_network(night):
-    ip, (ok, sig_dbm, rate, ssid) = get_network_snapshot()
+    ip, (ok, sig_dbm, rate, ssid) = TELEMETRY.network
     bars = wifi_bars_from_dbm(sig_dbm)
     clear()
     center_text(0, "NETWORK", FONT)
@@ -474,6 +524,9 @@ def page_network(night):
 # 5tratMux live attack telemetry
 # ----------------------------
 MUX_STATUS_URL = "http://127.0.0.1:21222/api/status?compact=1"
+MUX_POLL_SECONDS = 5.0
+MUX_HTTP_TIMEOUT = 1.5
+MUX_HTTP_TOTAL_SECONDS = 3.0
 
 MUX_COIN_NAMES = {
     "5tratsmack": "5TRAT",
@@ -498,35 +551,25 @@ def fetch_mux_attack():
       {}    = valid response, no active attack
       None  = API/network failure
     """
-    try:
-        req = Request(
-            MUX_STATUS_URL,
-            headers={
-                "User-Agent": "5tratum-oled",
-                "Accept": "application/json",
-            },
-        )
+    payload = http_get_json(
+        MUX_STATUS_URL,
+        timeout=MUX_HTTP_TIMEOUT,
+        total=MUX_HTTP_TOTAL_SECONDS,
+        user_agent="5tratum-oled",
+    )
 
-        with urlopen(req, timeout=1.5) as r:
-            raw = r.read().decode("utf-8", errors="ignore")
-
-        payload = json.loads(raw)
-
-        if not isinstance(payload, dict):
-            return None
-
-        attack = payload.get("aiAttack")
-
-        if not isinstance(attack, dict):
-            return {}
-
-        if not attack.get("active"):
-            return {}
-
-        return attack
-
-    except Exception:
+    if not isinstance(payload, dict):
         return None
+
+    attack = payload.get("aiAttack")
+
+    if not isinstance(attack, dict):
+        return {}
+
+    if not attack.get("active"):
+        return {}
+
+    return attack
 
 
 def mux_remaining_seconds(attack):
@@ -658,41 +701,64 @@ def page_mining(night, coin_name, mcache):
 
 
 class Telemetry:
-    """Latest poll results. The poller swaps whole objects in; the render loop only reads."""
+    """Latest poll results. Each field has exactly one writer (its poller thread),
+    which swaps whole objects in; the render loop only reads."""
 
     def __init__(self):
-        self.active_coins = []
-        self.mux_attack = None
-        self.ready = threading.Event()
+        self.active_coins = []                            # written by poll_pools
+        self.network = ("no-ip", (False, None, "", ""))   # written by poll_network
+        self.mux_attack = None                            # written by poll_mux
+        self.pools_ready = threading.Event()
+        self.mux_ready = threading.Event()
 
 
 TELEMETRY = Telemetry()
 
 
-def poller():
-    """Poll 5tratMux and the pool APIs off the render loop, so a slow or dead API cannot freeze the display."""
+def poll_mux():
+    new_mux_attack = fetch_mux_attack()
+
+    # None means communication error:
+    # keep the existing cached attack until its timer expires.
+    if new_mux_attack is not None:
+        TELEMETRY.mux_attack = new_mux_attack if new_mux_attack else None
+    elif mux_remaining_seconds(TELEMETRY.mux_attack) <= 0:
+        TELEMETRY.mux_attack = None
+
+
+def poll_pools():
+    TELEMETRY.active_coins = get_active_coins()
+
+
+def poll_network():
+    TELEMETRY.network = (get_ip(), get_wifi_info())
+
+
+def poll_forever(name, interval, step, ready):
+    """Run `step` every `interval` seconds on its own thread. 5tratMux, the pool
+    APIs and the local network lookup each get one, so none of them can delay
+    another, and none can freeze the display."""
     while True:
         started = time.monotonic()
         try:
-            new_mux_attack = fetch_mux_attack()
-
-            # None means communication error:
-            # keep the existing cached attack until its timer expires.
-            if new_mux_attack is not None:
-                TELEMETRY.mux_attack = new_mux_attack if new_mux_attack else None
-
-            TELEMETRY.active_coins = get_active_coins()
+            step()
         except Exception as e:
-            log("poll", f"telemetry poll error ({e!r})")
-        TELEMETRY.ready.set()
-        time.sleep(max(0.5, MINING_POLL_SECONDS - (time.monotonic() - started)))
+            log(name, f"{name} poll error ({e!r})")
+        ready.set()
+        time.sleep(max(0.5, interval - (time.monotonic() - started)))
 
 
 def main():
-    threading.Thread(target=poller, name="poller", daemon=True).start()
+    threading.Thread(target=poll_forever, name="poll-mux", daemon=True,
+                     args=("mux", MUX_POLL_SECONDS, poll_mux, TELEMETRY.mux_ready)).start()
+    threading.Thread(target=poll_forever, name="poll-pools", daemon=True,
+                     args=("pools", MINING_POLL_SECONDS, poll_pools, TELEMETRY.pools_ready)).start()
+    threading.Thread(target=poll_forever, name="poll-network", daemon=True,
+                     args=("network", NETWORK_POLL_SECONDS, poll_network, threading.Event())).start()
     boot_animation()
-    # Give the first poll a moment so the first page is not a false "No active miner".
-    TELEMETRY.ready.wait(timeout=4.0)
+    # Give the first polls a moment so the first page is not a false "No active miner".
+    TELEMETRY.pools_ready.wait(timeout=4.0)
+    TELEMETRY.mux_ready.wait(timeout=1.0)
 
     page_idx = 0
     page_started = time.monotonic()
@@ -706,18 +772,14 @@ def main():
             active_coins = TELEMETRY.active_coins
             mux_attack = TELEMETRY.mux_attack
 
-            # Real MUX attacks temporarily take over the OLED.
-            if mux_attack is not None:
-                if mux_remaining_seconds(mux_attack) > 0:
-                    page_mux_attack(night, mux_attack)
-                    safe_display()
-                    time.sleep(REFRESH_NIGHT if night else REFRESH_DAY)
-                    continue
-
-                # Countdown reached zero locally: drop the cached attack
-                # (unless the poller has already replaced it).
-                if TELEMETRY.mux_attack is mux_attack:
-                    TELEMETRY.mux_attack = None
+            # Real MUX attacks temporarily take over the OLED until the
+            # countdown reaches zero locally. An expired snapshot is simply
+            # skipped here; only the poller threads write TELEMETRY.
+            if mux_attack is not None and mux_remaining_seconds(mux_attack) > 0:
+                page_mux_attack(night, mux_attack)
+                safe_display()
+                time.sleep(REFRESH_NIGHT if night else REFRESH_DAY)
+                continue
 
             all_pages = ["main", "network"] + active_coins
 
