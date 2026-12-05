@@ -41,18 +41,25 @@ unit_property() {
 load_state="$(unit_property LoadState)" \
   || fail "Could not ask systemd about ${SERVICE}, so nothing was removed."
 
+# Stop first and confirm it, and only then switch off start-at-boot, so a
+# refusal here leaves the service exactly as it was found.
 if [[ "${load_state}" != "not-found" ]]; then
   say "Stopping ${SERVICE}..."
-  sudo systemctl disable --now "${SERVICE}" \
-    || say "WARNING: 'systemctl disable --now ${SERVICE}' reported a problem; checking the service state."
+  sudo systemctl stop "${SERVICE}" \
+    || say "WARNING: 'systemctl stop ${SERVICE}' reported a problem; checking the service state."
 fi
 
 active_state="$(unit_property ActiveState)" \
-  || fail "Could not confirm that ${SERVICE} has stopped, so nothing was removed."
+  || fail "Could not confirm that ${SERVICE} has stopped, so nothing was changed."
 case "${active_state}" in
   inactive|failed) ;;
-  *) fail "${SERVICE} is still '${active_state}', so nothing was removed. Stop it and run this again." ;;
+  *) fail "${SERVICE} is still '${active_state}', so nothing was changed. Stop it and run this again." ;;
 esac
+
+if [[ "${load_state}" != "not-found" ]]; then
+  sudo systemctl disable "${SERVICE}" \
+    || fail "Could not switch off start-at-boot for ${SERVICE}, so no files were removed."
+fi
 
 sudo rm -f "${UNIT_DIR:?}/${SERVICE:?}" "/etc/modules-load.d/${APP:?}.conf"
 sudo systemctl daemon-reload

@@ -28,7 +28,7 @@ INSTALL_DIR="${OLED_INSTALL_DIR:-${DEFAULT_INSTALL_DIR}}"
 UNIT_DIR="${OLED_UNIT_DIR:-/etc/systemd/system}"
 REPO_RAW="${OLED_REPO_RAW:-https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/${RELEASE}}"
 I2C_DEV="${OLED_I2C_DEV:-/dev/i2c-1}"
-START_WAIT="${OLED_START_WAIT:-8}"
+START_WAIT="${OLED_START_WAIT:-12}"
 FILES=(oled.py "${SERVICE}")
 
 say()  { echo "[${APP}] $*"; }
@@ -140,33 +140,59 @@ HAD_UNIT=false
 WAS_ENABLED=false
 WAS_ACTIVE=false
 
-# Undo what this run changed. Every step is checked; if any of them fails the
-# saved copies are kept and their location is reported.
+# Ask systemd for one property of the service. An answer is required: a failed
+# or empty query is never read as "stopped".
+unit_property() {
+  local value
+  value="$(systemctl show --property="$1" --value "${SERVICE}" 2>/dev/null)" || return 1
+  [[ -n "${value}" ]] || return 1
+  echo "${value}"
+}
+
+service_confirmed_stopped() {
+  local state
+  state="$(unit_property ActiveState)" || return 1
+  [[ "${state}" == "inactive" || "${state}" == "failed" ]]
+}
+
+# Undo what this run changed to the program and the service. (System packages
+# and the I2C setting are left as installed.) Every step is checked. If a file
+# cannot be put back, the service is left alone rather than restarted on a
+# half-restored program, and the saved copies are kept.
 roll_back() {
-  local ok=true
-  say "The install did not complete; putting things back as they were..."
+  local files_ok=true ok=true
+  say "The install did not complete; putting the program and service back as they were..."
   if [[ "${HAD_UNIT}" == "true" ]]; then
-    sudo install -m 0644 "${STAGE}/previous.service" "${UNIT_DIR}/${SERVICE}" || ok=false
+    sudo install -m 0644 "${STAGE}/previous.service" "${UNIT_DIR}/${SERVICE}" || files_ok=false
     if [[ "${HAD_OLED}" == "true" ]]; then
-      sudo install -m 0755 "${STAGE}/previous-oled.py" "${INSTALL_DIR}/oled.py" || ok=false
-    fi
-    sudo systemctl daemon-reload || ok=false
-    if [[ "${WAS_ENABLED}" == "true" ]]; then
-      sudo systemctl enable "${SERVICE}" >/dev/null 2>&1 || ok=false
+      sudo install -m 0755 "${STAGE}/previous-oled.py" "${INSTALL_DIR}/oled.py" || files_ok=false
     else
-      sudo systemctl disable "${SERVICE}" >/dev/null 2>&1 || ok=false
+      sudo rm -f "${INSTALL_DIR:?}/oled.py" || files_ok=false
     fi
-    if [[ "${WAS_ACTIVE}" == "true" ]]; then
-      sudo systemctl restart "${SERVICE}" || ok=false
+    if [[ "${files_ok}" == "true" ]]; then
+      sudo systemctl daemon-reload || files_ok=false
+    fi
+    if [[ "${files_ok}" != "true" ]]; then
+      say "WARNING: the previous files could not all be restored, so the service was left as it is."
+      ok=false
     else
-      sudo systemctl stop "${SERVICE}" || ok=false
+      if [[ "${WAS_ENABLED}" == "true" ]]; then
+        sudo systemctl enable "${SERVICE}" >/dev/null 2>&1 || ok=false
+      else
+        sudo systemctl disable "${SERVICE}" >/dev/null 2>&1 || ok=false
+      fi
+      if [[ "${WAS_ACTIVE}" == "true" ]]; then
+        sudo systemctl restart "${SERVICE}" || ok=false
+      else
+        sudo systemctl stop "${SERVICE}" || ok=false
+      fi
     fi
   else
-    # First install: stop the new service, and only remove its files once
-    # systemd confirms it is no longer running.
-    sudo systemctl disable --now "${SERVICE}" >/dev/null 2>&1
-    if systemctl is-active --quiet "${SERVICE}"; then
-      say "WARNING: ${SERVICE} could not be stopped, so its files were left in place."
+    # First install: stop the new service, and remove its files only once
+    # systemd positively confirms it is no longer running.
+    sudo systemctl disable --now "${SERVICE}" >/dev/null 2>&1 || true
+    if ! service_confirmed_stopped; then
+      say "WARNING: could not confirm that ${SERVICE} has stopped, so its files were left in place."
       ok=false
     else
       sudo rm -f "${UNIT_DIR:?}/${SERVICE:?}" || ok=false
@@ -186,9 +212,9 @@ roll_back() {
   fi
   if [[ "${ok}" == "true" ]]; then
     if [[ "${HAD_UNIT}" == "true" ]]; then
-      say "The previous version is back in place, in the state it was in before."
+      say "The previous program and service are back in place, in the state they were in before."
     else
-      say "Nothing from this install was left behind."
+      say "The program and service from this install were removed."
     fi
     return 0
   fi
@@ -205,11 +231,13 @@ finish() {
   fi
   if [[ "${keep_stage}" == "true" ]]; then
     say "The saved copies of the previous files were kept in ${STAGE}"
-  else
-    rm -rf "${STAGE:?}"
+  elif ! rm -rf "${STAGE:?}"; then
+    say "WARNING: could not remove the temporary folder ${STAGE}"
+    [[ ${code} -eq 0 ]] && code=1
   fi
-  if [[ "${HAVE_LOCK}" == "true" ]]; then
-    sudo rmdir "${LOCK_DIR}" 2>/dev/null
+  if [[ "${HAVE_LOCK}" == "true" ]] && ! sudo rmdir "${LOCK_DIR}"; then
+    say "WARNING: could not remove the lock ${LOCK_DIR}; remove it with: sudo rmdir ${LOCK_DIR}"
+    [[ ${code} -eq 0 ]] && code=1
   fi
   exit "${code}"
 }
@@ -367,9 +395,14 @@ sudo systemctl daemon-reload
 sudo systemctl enable "${SERVICE}"
 sudo systemctl restart "${SERVICE}"
 
+# The same process must still be running after the wait: a service that is
+# crash-looping can look "active" at any one moment.
 say "Checking that the service stays running..."
+pid_before="$(unit_property MainPID || echo 0)"
 sleep "${START_WAIT}"
-if ! systemctl is-active --quiet "${SERVICE}"; then
+pid_after="$(unit_property MainPID || echo 0)"
+if ! systemctl is-active --quiet "${SERVICE}" \
+   || [[ "${pid_before}" == "0" || "${pid_before}" != "${pid_after}" ]]; then
   sudo journalctl -u "${SERVICE}" -n 15 --no-pager 2>/dev/null || true
   fail "${SERVICE} did not stay running (its last log lines are above)."
 fi
