@@ -400,6 +400,8 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
             if cut.is_set() or time.monotonic() > deadline:
                 return None
             if not chunk:
+                if getattr(response, "length", None):
+                    return None     # the reply promised more than it sent
                 break
             size += len(chunk)
             if size > HTTP_MAX_BYTES:
