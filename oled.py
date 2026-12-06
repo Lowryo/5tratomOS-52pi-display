@@ -26,7 +26,7 @@ NIGHT_START_HOUR = 23
 NIGHT_END_HOUR = 7
 HTTP_TIMEOUT = 0.5          # per socket operation, pool APIs
 HTTP_TOTAL_SECONDS = 2.0    # whole request, pool APIs
-HTTP_MAX_BYTES = 1_000_000  # largest reply accepted
+HTTP_MAX_BYTES = 32_000_000  # largest reply accepted; 5tratMux status alone is over 1.5 MB
 MINING_POLL_SECONDS = 5.0
 NETWORK_POLL_SECONDS = 5.0
 INIT_RETRY_SECONDS = 5.0
@@ -525,8 +525,8 @@ def page_network(night):
 # ----------------------------
 MUX_STATUS_URL = "http://127.0.0.1:21222/api/status?compact=1"
 MUX_POLL_SECONDS = 5.0
-MUX_HTTP_TIMEOUT = 1.5
-MUX_HTTP_TOTAL_SECONDS = 3.0
+MUX_HTTP_TIMEOUT = 12.0        # 5tratMux can take 9 s or more to start answering
+MUX_HTTP_TOTAL_SECONDS = 15.0
 
 MUX_COIN_NAMES = {
     "5tratsmack": "5TRAT",
