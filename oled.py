@@ -352,6 +352,16 @@ def age_from_timestamp(v):
     return None
 
 
+def limit_socket(response, seconds):
+    """Make the next read on an open reply give up after `seconds`. The
+    standard library offers no public way to change this once the reply is
+    open; if its internals ever differ, the per-read timeout simply stays."""
+    try:
+        response.fp.raw._sock.settimeout(max(seconds, 0.05))
+    except Exception:
+        pass
+
+
 def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user_agent="oled"):
     """GET url and parse the JSON reply; None on any failure.
 
@@ -363,11 +373,16 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
         req = Request(url, headers={"User-Agent": user_agent, "Accept": "application/json"})
         chunks = []
         size = 0
-        with urlopen(req, timeout=timeout) as r:
+        with urlopen(req, timeout=min(timeout, total)) as r:
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                # No single read may outlast what is left of the whole allowance.
+                limit_socket(r, min(timeout, remaining))
+                chunk = r.read1(65536)
                 if time.monotonic() > deadline:
                     return None
-                chunk = r.read1(65536)
                 if not chunk:
                     break
                 size += len(chunk)
