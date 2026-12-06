@@ -9,9 +9,9 @@ import datetime
 import signal
 import subprocess
 import threading
-from urllib.request import Request, urlopen
-from urllib.error import URLError, HTTPError
-from socket import timeout as SocketTimeout
+import socket
+import http.client
+from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw, ImageFont
 from luma.core.interface.serial import i2c
@@ -26,7 +26,7 @@ NIGHT_START_HOUR = 23
 NIGHT_END_HOUR = 7
 HTTP_TIMEOUT = 0.5          # per socket operation, pool APIs
 HTTP_TOTAL_SECONDS = 2.0    # whole request, pool APIs
-HTTP_MAX_BYTES = 1_000_000  # largest reply accepted
+HTTP_MAX_BYTES = 32_000_000  # largest reply accepted; 5tratMux status alone is over 1.5 MB
 MINING_POLL_SECONDS = 5.0
 NETWORK_POLL_SECONDS = 5.0
 INIT_RETRY_SECONDS = 5.0
@@ -352,33 +352,69 @@ def age_from_timestamp(v):
     return None
 
 
+def _cut_connection(sock, cut):
+    """Watchdog: end a request that has used up its whole allowance."""
+    cut.set()
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user_agent="oled"):
     """GET url and parse the JSON reply; None on any failure.
 
-    `timeout` bounds each socket operation and `total` bounds the whole
-    request, so a server that keeps trickling data cannot hold a poller up.
+    `timeout` bounds each socket operation. `total` bounds the whole request:
+    connecting, the reply's headers and its body. A watchdog shuts the
+    connection at that moment, so a slow server cannot hold a poller longer.
+    Only plain http addresses are read, and redirects are not followed.
     """
     deadline = time.monotonic() + total
+    cut = threading.Event()
     try:
-        req = Request(url, headers={"User-Agent": user_agent, "Accept": "application/json"})
+        parts = urlsplit(url)
+        port = parts.port or 80
+    except ValueError:
+        return None
+    if parts.scheme != "http" or not parts.hostname:
+        return None
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+
+    connection = None
+    watchdog = None
+    try:
+        # Built inside the handler: a malformed host name is refused here.
+        connection = http.client.HTTPConnection(parts.hostname, port, timeout=min(timeout, total))
+        connection.connect()
+        watchdog = threading.Timer(max(deadline - time.monotonic(), 0.0), _cut_connection, args=(connection.sock, cut))
+        watchdog.daemon = True
+        watchdog.start()
+        connection.request("GET", path, headers={"User-Agent": user_agent, "Accept": "application/json", "Connection": "close"})
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
         chunks = []
         size = 0
-        with urlopen(req, timeout=timeout) as r:
-            while True:
-                if time.monotonic() > deadline:
-                    return None
-                chunk = r.read1(65536)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > HTTP_MAX_BYTES:
-                    return None
-                chunks.append(chunk)
+        while True:
+            chunk = response.read1(65536)
+            if cut.is_set() or time.monotonic() > deadline:
+                return None
+            if not chunk:
+                if getattr(response, "length", None):
+                    return None     # the reply promised more than it sent
+                break
+            size += len(chunk)
+            if size > HTTP_MAX_BYTES:
+                return None
+            chunks.append(chunk)
         return json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
-    except (URLError, HTTPError, SocketTimeout, TimeoutError, OSError, json.JSONDecodeError):
-        return None
     except Exception:
         return None
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
+        if connection is not None:
+            connection.close()
 
 
 def parse_hashrate_ths(v):
@@ -525,8 +561,8 @@ def page_network(night):
 # ----------------------------
 MUX_STATUS_URL = "http://127.0.0.1:21222/api/status?compact=1"
 MUX_POLL_SECONDS = 5.0
-MUX_HTTP_TIMEOUT = 1.5
-MUX_HTTP_TOTAL_SECONDS = 3.0
+MUX_HTTP_TIMEOUT = 12.0        # 5tratMux can take 9 s or more to start answering
+MUX_HTTP_TOTAL_SECONDS = 15.0
 
 MUX_COIN_NAMES = {
     "5tratsmack": "5TRAT",
