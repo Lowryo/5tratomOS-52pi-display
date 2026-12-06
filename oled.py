@@ -380,9 +380,11 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
         return None
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
 
-    connection = http.client.HTTPConnection(parts.hostname, port, timeout=min(timeout, total))
+    connection = None
     watchdog = None
     try:
+        # Built inside the handler: a malformed host name is refused here.
+        connection = http.client.HTTPConnection(parts.hostname, port, timeout=min(timeout, total))
         connection.connect()
         watchdog = threading.Timer(max(deadline - time.monotonic(), 0.0), _cut_connection, args=(connection.sock, cut))
         watchdog.daemon = True
@@ -409,7 +411,8 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
     finally:
         if watchdog is not None:
             watchdog.cancel()
-        connection.close()
+        if connection is not None:
+            connection.close()
 
 
 def parse_hashrate_ths(v):
