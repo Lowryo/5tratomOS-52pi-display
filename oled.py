@@ -9,9 +9,9 @@ import datetime
 import signal
 import subprocess
 import threading
-from urllib.request import Request, urlopen
-from urllib.error import URLError, HTTPError
-from socket import timeout as SocketTimeout
+import socket
+import http.client
+from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw, ImageFont
 from luma.core.interface.serial import i2c
@@ -352,48 +352,64 @@ def age_from_timestamp(v):
     return None
 
 
-def limit_socket(response, seconds):
-    """Make the next read on an open reply give up after `seconds`. The
-    standard library offers no public way to change this once the reply is
-    open; if its internals ever differ, the per-read timeout simply stays."""
+def _cut_connection(sock, cut):
+    """Watchdog: end a request that has used up its whole allowance."""
+    cut.set()
     try:
-        response.fp.raw._sock.settimeout(max(seconds, 0.05))
-    except Exception:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
         pass
 
 
 def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user_agent="oled"):
     """GET url and parse the JSON reply; None on any failure.
 
-    `timeout` bounds each socket operation and `total` bounds the whole
-    request, so a server that keeps trickling data cannot hold a poller up.
+    `timeout` bounds each socket operation. `total` bounds the whole request:
+    connecting, the reply's headers and its body. A watchdog shuts the
+    connection at that moment, so a slow server cannot hold a poller longer.
+    Only plain http addresses are read, and redirects are not followed.
     """
     deadline = time.monotonic() + total
+    cut = threading.Event()
     try:
-        req = Request(url, headers={"User-Agent": user_agent, "Accept": "application/json"})
+        parts = urlsplit(url)
+        port = parts.port or 80
+    except ValueError:
+        return None
+    if parts.scheme != "http" or not parts.hostname:
+        return None
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+
+    connection = http.client.HTTPConnection(parts.hostname, port, timeout=min(timeout, total))
+    watchdog = None
+    try:
+        connection.connect()
+        watchdog = threading.Timer(max(deadline - time.monotonic(), 0.0), _cut_connection, args=(connection.sock, cut))
+        watchdog.daemon = True
+        watchdog.start()
+        connection.request("GET", path, headers={"User-Agent": user_agent, "Accept": "application/json", "Connection": "close"})
+        response = connection.getresponse()
+        if response.status != 200:
+            return None
         chunks = []
         size = 0
-        with urlopen(req, timeout=min(timeout, total)) as r:
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                # No single read may outlast what is left of the whole allowance.
-                limit_socket(r, min(timeout, remaining))
-                chunk = r.read1(65536)
-                if time.monotonic() > deadline:
-                    return None
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > HTTP_MAX_BYTES:
-                    return None
-                chunks.append(chunk)
+        while True:
+            chunk = response.read1(65536)
+            if cut.is_set() or time.monotonic() > deadline:
+                return None
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > HTTP_MAX_BYTES:
+                return None
+            chunks.append(chunk)
         return json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
-    except (URLError, HTTPError, SocketTimeout, TimeoutError, OSError, json.JSONDecodeError):
-        return None
     except Exception:
         return None
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
+        connection.close()
 
 
 def parse_hashrate_ths(v):
