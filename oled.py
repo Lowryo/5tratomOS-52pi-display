@@ -641,6 +641,20 @@ def is_yes(value):
     return False
 
 
+def is_no(value):
+    """True only for a real no: false, 0, a missing value, or the words
+    false/0/no/off. Anything else is neither a yes nor a no."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, (int, float)):
+        return value == 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("false", "0", "no", "off", "")
+    return False
+
+
 def fetch_mux_attack():
     """
     Read the authoritative LIVE aiAttack object directly from 5tratMux.
@@ -648,7 +662,7 @@ def fetch_mux_attack():
     Returns:
       dict  = active attack
       {}    = valid response, no active attack
-      None  = API/network failure
+      None  = API/network failure, or an "active" value that is neither yes nor no
     """
     payload = http_get_json(
         MUX_STATUS_URL,
@@ -667,7 +681,11 @@ def fetch_mux_attack():
         return {}
 
     if not is_yes(attack.get("active")):
-        return {}
+        # A clear no ends the attack page. A value that is neither a yes nor
+        # a no says nothing either way: treat it as a failed read, so an
+        # attack already on show is kept (and marked as not updating) rather
+        # than cleared on the strength of something unreadable.
+        return {} if is_no(attack.get("active")) else None
 
     # Keep only what the display shows, as plain small values. The rest of
     # the reply is dropped here, so nothing large or unexpected is cached.
