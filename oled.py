@@ -642,16 +642,15 @@ def is_yes(value):
 
 
 def is_no(value):
-    """True only for a real no: false, 0, a missing value, or the words
-    false/0/no/off. Anything else is neither a yes nor a no."""
-    if value is None:
-        return True
+    """True only for a real no: false, 0, or the words false/0/no/off.
+    Anything else, a missing or empty value included, is neither a yes nor
+    a no."""
     if isinstance(value, bool):
         return not value
     if isinstance(value, (int, float)):
         return value == 0
     if isinstance(value, str):
-        return value.strip().lower() in ("false", "0", "no", "off", "")
+        return value.strip().lower() in ("false", "0", "no", "off")
     return False
 
 
@@ -682,7 +681,8 @@ def fetch_mux_attack():
 
     if not is_yes(attack.get("active")):
         # A clear no ends the attack page. A value that is neither a yes nor
-        # a no says nothing either way: treat it as a failed read, so an
+        # a no (missing, null and empty included) says nothing either way:
+        # treat it as a failed read, so an
         # attack already on show is kept (and marked as not updating) rather
         # than cleared on the strength of something unreadable.
         return {} if is_no(attack.get("active")) else None
