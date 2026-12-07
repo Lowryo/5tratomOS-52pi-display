@@ -93,8 +93,10 @@ The settings are constants at the top of `/opt/5tratum-oled/oled.py`:
 | `I2C_ADDR` | `0x3C` | I2C address of the panel |
 | `PAGE_SECONDS` | `8.0` | Seconds each page is shown |
 | `NIGHT_START_HOUR` / `NIGHT_END_HOUR` | `23` / `7` | Hours between which the display is dimmed (the range may cross midnight; equal values turn dimming off) |
-| `COINS` | BCH2, BCH, BTC, DGB, PPC, 5TRAT | Pools to poll and their local API addresses |
+| `COINS` | BCH2, BCH, BTC, DGB, PPC, 5TRAT | Pools to poll and their local API addresses (numeric IP addresses only, see below) |
 | `TITLE` | `5TRATUMOS` | Heading on the main page |
+
+Every address in `COINS` (and the 5tratMux address) must be a numeric IP address such as `127.0.0.1`, not a host name such as `localhost` or `pool.local`. The display never looks a name up, so a slow or broken name service cannot hold it up; a pool given by name is shown as not answering. Versions before v1.1.0 accepted names, so check this if you copy settings over from an older install.
 
 After editing, restart the service:
 
