@@ -706,8 +706,11 @@ def fetch_mux_attack():
 
 
 def mux_attack_unconfirmed(attack, now=None):
-    """True when the attack on show has not been confirmed by 5tratMux for
-    MUX_UNCONFIRMED_SECONDS: it is a remembered attack, not a live reading."""
+    """True when the attack on show is a remembered one, not a live reading:
+    the latest poll failed, or 5tratMux has not confirmed it for
+    MUX_UNCONFIRMED_SECONDS (the poller itself may have stopped)."""
+    if not isinstance(attack, dict) or attack.get("unconfirmed"):
+        return True
     try:
         confirmed = float(attack.get("confirmedAt"))
     except (AttributeError, TypeError, ValueError):
@@ -870,6 +873,10 @@ def poll_mux():
         TELEMETRY.mux_attack = new_mux_attack if new_mux_attack else None
     elif mux_remaining_seconds(TELEMETRY.mux_attack) <= 0:
         TELEMETRY.mux_attack = None
+    elif not TELEMETRY.mux_attack.get("unconfirmed"):
+        # Kept, but no longer confirmed: say so from the very next frame. A
+        # new object is swapped in whole; the one on show is never changed.
+        TELEMETRY.mux_attack = dict(TELEMETRY.mux_attack, unconfirmed=True)
 
 
 def poll_pools():
