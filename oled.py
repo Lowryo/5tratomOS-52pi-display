@@ -11,6 +11,7 @@ import subprocess
 import threading
 import socket
 import http.client
+import ipaddress
 from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw, ImageFont
@@ -370,7 +371,10 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
     `timeout` bounds each socket operation. `total` bounds the whole request:
     connecting, the reply's headers and its body. A watchdog shuts the
     connection at that moment, so a slow server cannot hold a poller longer.
-    Only plain http addresses are read, and redirects are not followed.
+    Only plain http addresses with a numeric IP host are read, so no name
+    lookup can add time, and redirects are not followed. A reply with broken
+    text is rejected, not repaired, and a reply that is only finished after
+    the deadline is not returned.
     """
     deadline = time.monotonic() + total
     cut = threading.Event()
@@ -380,6 +384,10 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
     except ValueError:
         return None
     if parts.scheme != "http" or not parts.hostname:
+        return None
+    try:
+        ipaddress.ip_address(parts.hostname)
+    except ValueError:
         return None
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
 
@@ -410,7 +418,10 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
             if size > max_bytes:
                 return None
             chunks.append(chunk)
-        return json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
+        parsed = json.loads(b"".join(chunks).decode("utf-8"))
+        if cut.is_set() or time.monotonic() > deadline:
+            return None     # a late answer is not used
+        return parsed
     except Exception:
         return None
     finally:
@@ -480,19 +491,11 @@ def mining_fetch(base_url):
         except Exception:
             ls = None
 
-    # Fallbacks for other APIs, but never use cache_age_s as last share.
-    if ls is None and wk > 0:
-        if "lastupdate" in obj:
-            try:
-                ts = float(obj.get("lastupdate"))
-                if ts > 1_000_000_000_000:
-                    ts /= 1000.0
-                if ts > 1_000_000_000:
-                    ls = int(max(0, time.time() - ts))
-            except Exception:
-                pass
-        elif "last_share_at" in obj and obj.get("last_share_at"):
-            ls = age_from_timestamp(obj.get("last_share_at"))
+    # Other APIs: an explicit last-share time only. A general "last update"
+    # time says when the stats were refreshed, not when a share arrived, so
+    # it is never shown as one; the page then shows the age as unknown.
+    if ls is None and wk > 0 and obj.get("last_share_at"):
+        ls = age_from_timestamp(obj.get("last_share_at"))
 
     return {
         "hr_ths": hr,
@@ -503,15 +506,26 @@ def mining_fetch(base_url):
     }
 
 
+class ActiveCoins(list):
+    """The pools with a miner on them, plus how many pools did not answer.
+    Without that count, "every pool failed" looks the same as "no miners"."""
+
+    def __init__(self, active=(), unanswered=0, total=0):
+        super().__init__(active)
+        self.unanswered = unanswered
+        self.total = total
+
+
 def get_active_coins():
-    active = []
+    active, unanswered = [], 0
     for coin in COINS:
         stats = mining_fetch(coin["base"])
         if not stats:
+            unanswered += 1
             continue
         if int(stats.get("workers", 0)) > 0:
             active.append({"name": coin["name"], "stats": stats})
-    return active
+    return ActiveCoins(active, unanswered, len(COINS))
 
 
 def fit_names(names, font, max_w=128):
@@ -530,10 +544,19 @@ def page_main(night, active):
     clear()
     center_text(0, TITLE, FONT)
     center_text(16, now_local().strftime("%d/%m %H:%M"), FONT_S)
-    center_text(32, f"ACTIVE: {len(active)}", FONT_S)
+    unanswered = getattr(active, "unanswered", 0)
+    total = getattr(active, "total", 0)
+    if unanswered:
+        center_text(32, f"ACTIVE: {len(active)} ({unanswered} n/a)", FONT_S)
+    else:
+        center_text(32, f"ACTIVE: {len(active)}", FONT_S)
     if active:
         names = fit_names([c["name"] for c in active], FONT_S)
         center_text(48, names, FONT_S)
+    elif unanswered and unanswered >= total:
+        center_text(48, "Pools not answering", FONT_S)      # nothing is known
+    elif unanswered:
+        center_text(48, "None seen (partial)", FONT_S)      # some pools unknown
     else:
         center_text(48, "No active miner", FONT_S)
 
@@ -581,6 +604,18 @@ MUX_COIN_NAMES = {
 }
 
 
+def is_yes(value):
+    """True only for a real yes: true, 1, or the words true/1/yes/on. The text
+    "false" is not a yes just because it is not empty."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return False
+
+
 def fetch_mux_attack():
     """
     Read the authoritative LIVE aiAttack object directly from 5tratMux.
@@ -606,7 +641,7 @@ def fetch_mux_attack():
     if not isinstance(attack, dict):
         return {}
 
-    if not attack.get("active"):
+    if not is_yes(attack.get("active")):
         return {}
 
     # Keep only what the display shows, as plain small values. The rest of
@@ -755,7 +790,7 @@ class Telemetry:
     which swaps whole objects in; the render loop only reads."""
 
     def __init__(self):
-        self.active_coins = []                            # written by poll_pools
+        self.active_coins = ActiveCoins()                 # written by poll_pools
         self.network = ("no-ip", (False, None, "", ""))   # written by poll_network
         self.mux_attack = None                            # written by poll_mux
         self.pools_ready = threading.Event()
