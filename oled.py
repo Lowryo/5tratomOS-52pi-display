@@ -489,7 +489,12 @@ def mining_fetch(base_url):
             return None
         if isinstance(wk, str):
             wk = wk.strip()
-            if not re.fullmatch(r"[0-9]{1,7}", wk):
+            if not re.fullmatch(r"[0-9]{1,64}", wk):
+                return None
+            # Leading zeroes do not change the number; the range check
+            # below is on the value, not on how long it was written.
+            wk = wk.lstrip("0") or "0"
+            if len(wk) > 7:
                 return None
         elif not isinstance(wk, (int, float)):
             return None
