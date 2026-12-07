@@ -27,7 +27,9 @@ NIGHT_END_HOUR = 7
 HTTP_TIMEOUT = 0.5          # per socket operation, pool APIs
 HTTP_TOTAL_SECONDS = 2.0    # whole request, pool APIs
 HTTP_MAX_BYTES = 1_000_000  # largest reply accepted from a pool
-MUX_HTTP_MAX_BYTES = 32_000_000  # 5tratMux only: its status alone is over 1.5 MB
+MUX_HTTP_MAX_BYTES = 8_000_000  # 5tratMux only: its status is over 1.5 MB; this leaves room to grow
+MUX_ATTACK_FIELDS = ("active", "endsAt", "targetId", "targetName", "awardedHashrate", "compatibleHashrate")
+MUX_MAX_WORKER_IDS = 32         # worker names kept from an attack
 MINING_POLL_SECONDS = 5.0
 NETWORK_POLL_SECONDS = 5.0
 INIT_RETRY_SECONDS = 5.0
@@ -608,7 +610,19 @@ def fetch_mux_attack():
     if not attack.get("active"):
         return {}
 
-    return attack
+    # Keep only what the display shows, as plain small values. The rest of
+    # the reply is dropped here, so nothing large or unexpected is cached.
+    kept = {}
+    for field in MUX_ATTACK_FIELDS:
+        value = attack.get(field)
+        if isinstance(value, (bool, int, float)):
+            kept[field] = value
+        elif isinstance(value, str):
+            kept[field] = value[:64]
+    workers = attack.get("workerIds")
+    if isinstance(workers, list):
+        kept["workerIds"] = [str(w)[:32] for w in workers[:MUX_MAX_WORKER_IDS] if isinstance(w, (str, int))]
+    return kept
 
 
 def mux_remaining_seconds(attack):
