@@ -478,11 +478,11 @@ def mining_fetch(base_url):
     # A reply only counts as an observation of this pool if it says how many
     # workers there are. Without that, "no miners" is not known: the pool is
     # treated as not answered rather than as an empty one.
-    if isinstance(wk, bool):
-        return None
-    if isinstance(wk, float) and wk != int(wk):
-        return None
     try:
+        if isinstance(wk, bool):
+            return None
+        if isinstance(wk, float) and (not math.isfinite(wk) or wk != int(wk)):
+            return None         # infinity, NaN or a fraction is not a count
         wk = int(wk)
     except Exception:
         return None
@@ -534,12 +534,16 @@ class ActiveCoins(list):
 def get_active_coins():
     active, unanswered = [], 0
     for coin in COINS:
-        stats = mining_fetch(coin["base"])
+        # One pool's unusable reply is that pool's problem only: the round
+        # always finishes and is published, with that pool as not answered.
+        try:
+            stats = mining_fetch(coin["base"])
+            if stats and int(stats.get("workers", 0)) > 0:
+                active.append({"name": coin["name"], "stats": stats})
+        except Exception:
+            stats = None
         if not stats:
             unanswered += 1
-            continue
-        if int(stats.get("workers", 0)) > 0:
-            active.append({"name": coin["name"], "stats": stats})
     return ActiveCoins(active, unanswered, len(COINS))
 
 
