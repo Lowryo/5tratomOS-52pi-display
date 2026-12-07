@@ -104,15 +104,28 @@ After editing, restart the service:
 sudo systemctl restart 5tratum-oled.service
 ```
 
-Then check that the pools still answer: a running service does not mean every pool was reached. The quickest check does not depend on what the display is showing. Ask each `COINS` address yourself, using the same path the display reads (change the ports to match your settings):
+Then check that the pools still answer: a running service does not mean every pool was reached. This check reads the `COINS` list from the installed file and asks each configured address, host and port, the same way the display does, independently of what the screen is showing:
 
 ```bash
-for port in 21223 21212 21215 21213 21220 21226; do
-  printf '%s: ' "$port"; curl -s -m 3 -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:${port}/api/pool"
-done
+python3 - /opt/5tratum-oled/oled.py <<'PY'
+import ast, json, sys, urllib.request
+tree = ast.parse(open(sys.argv[1]).read())
+coins = next(ast.literal_eval(node.value) for node in tree.body
+             if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "COINS")
+for coin in coins:
+    url = coin["base"] + "/api/pool"
+    try:
+        reply = json.load(urllib.request.urlopen(url, timeout=3))
+        workers = reply.get("workers") if isinstance(reply, dict) else None
+        print(f"{coin['name']:6} {url}  workers = {workers!r}" + ("" if workers is not None else "  <- display counts this as n/a"))
+    except Exception as error:
+        print(f"{coin['name']:6} {url}  NO ANSWER ({type(error).__name__})")
+PY
 ```
 
-`200` means that pool answered; `000` means it did not. On the display itself, the main page shows `ACTIVE: n`, and `(k n/a)` after the count means `k` pools did not answer. The main page appears within a minute of a restart unless a 5tratMux attack is running; then the attack page is shown instead (marked `NO UPDATE` if 5tratMux stops confirming it) until the attack's end time. A pool written as a host name instead of a numeric address is never asked, and a pool whose API is down or at another port does not answer either.
+Each pool should print a `workers` number. `NO ANSWER` means nothing answered at that address; a reply with no `workers` value is one the display cannot use, so it counts that pool as not answering too. A pool written as a host name instead of a numeric address is never asked by the display.
+
+On the display itself, the main page shows `ACTIVE: n`, and `(k n/a)` after the count means `k` pools gave no usable reply. The main page can be held off by an attack page: one 5tratMux reported as running, or one it has since stopped confirming (marked `NO UPDATE`). That page stays until the attack's end time or until 5tratMux says no attack is running, so after a restart the main page may take that long to return. The check above does not wait for it.
 
 Running the installer again replaces `oled.py`, so keep a note of any changes you make.
 
