@@ -104,26 +104,77 @@ After editing, restart the service:
 sudo systemctl restart 5tratum-oled.service
 ```
 
-Then check that the pools still answer: a running service does not mean every pool was reached. This check reads the `COINS` list from the installed file and asks each configured address, host and port, the same way the display does, independently of what the screen is showing:
+Then check that the pools still answer: a running service does not mean every pool was reached. The check below reads the `COINS` list from the program file the service actually runs, then asks each configured address the way the display does: numeric addresses only, no redirects, half a second per network step, two seconds per pool, at most 1 MB read, and the same rule for the worker count (a whole number from 0 to 1,000,000). It sends nothing to the panel and does not touch the running service.
 
 ```bash
-python3 - /opt/5tratum-oled/oled.py <<'PY'
-import ast, json, sys, urllib.request
+OLED_PY="$(systemctl cat 5tratum-oled.service | sed -n 's/^ExecStart=.*"\([^"]*oled\.py\)".*/\1/p')"
+echo "checking ${OLED_PY:?could not find oled.py in the service file}"
+python3 - "$OLED_PY" <<'PY'
+import ast, http.client, ipaddress, json, re, sys, time
+from urllib.parse import urlsplit
 tree = ast.parse(open(sys.argv[1]).read())
 coins = next(ast.literal_eval(node.value) for node in tree.body
              if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "COINS")
+
+def count(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, str) and re.fullmatch(r"\s*[0-9]{1,64}\s*", value):
+        value = int(value)
+    return value if isinstance(value, int) and 0 <= value <= 1_000_000 else None
+
 for coin in coins:
     url = coin["base"] + "/api/pool"
+    parts = urlsplit(url)
     try:
-        reply = json.load(urllib.request.urlopen(url, timeout=3))
-        workers = reply.get("workers") if isinstance(reply, dict) else None
-        print(f"{coin['name']:6} {url}  workers = {workers!r}" + ("" if workers is not None else "  <- display counts this as n/a"))
-    except Exception as error:
+        ipaddress.ip_address(parts.hostname or "")
+    except ValueError:
+        print(f"{coin['name']:6} {url}  NOT ASKED: the address is not a numeric IP")
+        continue
+    started = time.monotonic()
+    try:
+        connection = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=0.5)
+        connection.request("GET", parts.path or "/", headers={"User-Agent": "oled"})
+        reply = connection.getresponse()
+        body = b""
+        while len(body) <= 1_000_000 and time.monotonic() - started <= 2.0:
+            chunk = reply.read(65536)
+            if not chunk:
+                break
+            body += chunk
+        connection.close()
+    except TimeoutError:
+        print(f"{coin['name']:6} {url}  NO ANSWER IN TIME (the display waits 0.5 s per step)")
+        continue
+    except OSError as error:
         print(f"{coin['name']:6} {url}  NO ANSWER ({type(error).__name__})")
+        continue
+    took = time.monotonic() - started
+    if took > 2.0:
+        print(f"{coin['name']:6} {url}  TOO SLOW ({took:.1f} s; the display gives up after 2 s)")
+    elif 300 <= reply.status < 400:
+        print(f"{coin['name']:6} {url}  ANSWERED, NOT USABLE: HTTP {reply.status} redirect (the display does not follow redirects)")
+    elif reply.status != 200:
+        print(f"{coin['name']:6} {url}  ANSWERED, NOT USABLE: HTTP {reply.status}")
+    elif len(body) > 1_000_000:
+        print(f"{coin['name']:6} {url}  ANSWERED, NOT USABLE: reply larger than 1 MB")
+    else:
+        try:
+            data = json.loads(body)
+        except ValueError:
+            print(f"{coin['name']:6} {url}  ANSWERED, NOT USABLE: the reply is not JSON")
+            continue
+        workers = count(data.get("workers")) if isinstance(data, dict) else None
+        if workers is None:
+            print(f"{coin['name']:6} {url}  ANSWERED, NOT USABLE: no usable worker count")
+        else:
+            print(f"{coin['name']:6} {url}  OK, workers = {workers}")
 PY
 ```
 
-Each pool should print a `workers` number. `NO ANSWER` means nothing answered at that address; a reply with no `workers` value is one the display cannot use, so it counts that pool as not answering too. A pool written as a host name instead of a numeric address is never asked by the display.
+`OK` means the display can use that pool's reply. `NO ANSWER` means nothing answered at that address, and `NO ANSWER IN TIME` that it did not answer within the display's limits. `ANSWERED, NOT USABLE` and `TOO SLOW` mean something answered but the display counts the pool as not answering. This is a close copy of the display's rules for reading a pool, not the display itself: if it says `OK` and the display still shows the pool as `n/a`, the display's own verdict is the one that counts.
 
 On the display itself, the main page shows `ACTIVE: n`, and `(k n/a)` after the count means `k` pools gave no usable reply. The main page can be held off by an attack page: one 5tratMux reported as running, or one it has since stopped confirming (marked `NO UPDATE`). That page stays until the attack's end time or until 5tratMux says no attack is running, so after a restart the main page may take that long to return. The check above does not wait for it.
 
