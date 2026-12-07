@@ -11,6 +11,8 @@ import subprocess
 import threading
 import socket
 import http.client
+import ipaddress
+from decimal import Decimal
 from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw, ImageFont
@@ -370,7 +372,15 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
     `timeout` bounds each socket operation. `total` bounds the whole request:
     connecting, the reply's headers and its body. A watchdog shuts the
     connection at that moment, so a slow server cannot hold a poller longer.
-    Only plain http addresses are read, and redirects are not followed.
+    Only plain http addresses with a numeric IP host are read, so no name
+    lookup can add time, and redirects are not followed. A reply with broken
+    text is rejected, not repaired.
+
+    What is promised: the network part ends by the deadline, and an answer
+    that is only ready after the deadline is thrown away. Turning the bytes
+    into JSON is not interruptible; its time is bounded by `max_bytes`, so
+    the caller can get its None a little after the deadline, never a late
+    answer.
     """
     deadline = time.monotonic() + total
     cut = threading.Event()
@@ -380,6 +390,10 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
     except ValueError:
         return None
     if parts.scheme != "http" or not parts.hostname:
+        return None
+    try:
+        ipaddress.ip_address(parts.hostname)
+    except ValueError:
         return None
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
 
@@ -410,7 +424,10 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
             if size > max_bytes:
                 return None
             chunks.append(chunk)
-        return json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
+        parsed = json.loads(b"".join(chunks).decode("utf-8"), parse_float=json_float)
+        if cut.is_set() or time.monotonic() > deadline:
+            return None     # a late answer is not used
+        return parsed
     except Exception:
         return None
     finally:
@@ -459,10 +476,33 @@ def mining_fetch(base_url):
     nd = obj.get("network_difficulty")
     ls = None
 
+    # A reply only counts as an observation of this pool if it says how many
+    # workers there are. Without that, "no miners" is not known: the pool is
+    # treated as not answered rather than as an empty one.
+    # A count is a whole number from 0 to MAX_WORKER_COUNT, however it is
+    # written (3, 3.0, "3"). Anything a float could only round to one, any
+    # fraction, and anything larger is not a count.
     try:
+        if isinstance(wk, (bool, RoundedFloat)):
+            return None
+        if isinstance(wk, float) and (not math.isfinite(wk) or wk != int(wk)):
+            return None
+        if isinstance(wk, str):
+            wk = wk.strip()
+            if not re.fullmatch(r"[0-9]{1,64}", wk):
+                return None
+            # Leading zeroes do not change the number; the range check
+            # below is on the value, not on how long it was written.
+            wk = wk.lstrip("0") or "0"
+            if len(wk) > 7:
+                return None
+        elif not isinstance(wk, (int, float)):
+            return None
         wk = int(wk)
     except Exception:
-        wk = 0
+        return None
+    if not 0 <= wk <= MAX_WORKER_COUNT:
+        return None
 
     wa = obj.get("workers_api", {}) if isinstance(obj.get("workers_api"), dict) else {}
 
@@ -480,19 +520,11 @@ def mining_fetch(base_url):
         except Exception:
             ls = None
 
-    # Fallbacks for other APIs, but never use cache_age_s as last share.
-    if ls is None and wk > 0:
-        if "lastupdate" in obj:
-            try:
-                ts = float(obj.get("lastupdate"))
-                if ts > 1_000_000_000_000:
-                    ts /= 1000.0
-                if ts > 1_000_000_000:
-                    ls = int(max(0, time.time() - ts))
-            except Exception:
-                pass
-        elif "last_share_at" in obj and obj.get("last_share_at"):
-            ls = age_from_timestamp(obj.get("last_share_at"))
+    # Other APIs: an explicit last-share time only. A general "last update"
+    # time says when the stats were refreshed, not when a share arrived, so
+    # it is never shown as one; the page then shows the age as unknown.
+    if ls is None and wk > 0 and obj.get("last_share_at"):
+        ls = age_from_timestamp(obj.get("last_share_at"))
 
     return {
         "hr_ths": hr,
@@ -503,15 +535,31 @@ def mining_fetch(base_url):
     }
 
 
+class ActiveCoins(list):
+    """The pools with a miner on them, plus how many pools did not answer.
+    Without that count, "every pool failed" looks the same as "no miners"."""
+
+    def __init__(self, active=(), unanswered=0, total=0, pending=False):
+        super().__init__(active)
+        self.unanswered = unanswered
+        self.total = total
+        self.pending = pending      # True until the first round of polls is in
+
+
 def get_active_coins():
-    active = []
+    active, unanswered = [], 0
     for coin in COINS:
-        stats = mining_fetch(coin["base"])
+        # One pool's unusable reply is that pool's problem only: the round
+        # always finishes and is published, with that pool as not answered.
+        try:
+            stats = mining_fetch(coin["base"])
+            if stats and int(stats.get("workers", 0)) > 0:
+                active.append({"name": coin["name"], "stats": stats})
+        except Exception:
+            stats = None
         if not stats:
-            continue
-        if int(stats.get("workers", 0)) > 0:
-            active.append({"name": coin["name"], "stats": stats})
-    return active
+            unanswered += 1
+    return ActiveCoins(active, unanswered, len(COINS))
 
 
 def fit_names(names, font, max_w=128):
@@ -530,10 +578,23 @@ def page_main(night, active):
     clear()
     center_text(0, TITLE, FONT)
     center_text(16, now_local().strftime("%d/%m %H:%M"), FONT_S)
-    center_text(32, f"ACTIVE: {len(active)}", FONT_S)
+    unanswered = getattr(active, "unanswered", 0)
+    total = getattr(active, "total", 0)
+    if getattr(active, "pending", False):
+        center_text(32, "ACTIVE: ...", FONT_S)
+        center_text(48, "Checking pools", FONT_S)       # nothing is known yet
+        return
+    if unanswered:
+        center_text(32, f"ACTIVE: {len(active)} ({unanswered} n/a)", FONT_S)
+    else:
+        center_text(32, f"ACTIVE: {len(active)}", FONT_S)
     if active:
         names = fit_names([c["name"] for c in active], FONT_S)
         center_text(48, names, FONT_S)
+    elif unanswered and unanswered >= total:
+        center_text(48, "Pools not answering", FONT_S)      # nothing is known
+    elif unanswered:
+        center_text(48, "None seen (partial)", FONT_S)      # some pools unknown
     else:
         center_text(48, "No active miner", FONT_S)
 
@@ -564,6 +625,8 @@ def page_network(night):
 # ----------------------------
 MUX_STATUS_URL = "http://127.0.0.1:21222/api/status?compact=1"
 MUX_POLL_SECONDS = 5.0
+MUX_UNCONFIRMED_SECONDS = 20.0      # after this long without a good read, the attack page says so
+MUX_UNCONFIRMED_TITLE = "ATTACK (NO UPDATE)"
 MUX_HTTP_TIMEOUT = 12.0        # 5tratMux can take 9 s or more to start answering
 MUX_HTTP_TOTAL_SECONDS = 15.0
 
@@ -581,14 +644,64 @@ MUX_COIN_NAMES = {
 }
 
 
+MAX_WORKER_COUNT = 1_000_000
+
+
+class RoundedFloat(float):
+    """A number from a reply that a float could not hold exactly, so its
+    value here is only close to what was written. Fine as a measurement;
+    never taken as an exact 0 or 1."""
+
+
+def json_float(text):
+    """parse_float hook: an ordinary float when that is exactly what was
+    written, otherwise a RoundedFloat. 1e-400 is not zero and
+    0.99999999999999999 is not one, though a float rounds them so."""
+    number = float(text)
+    try:
+        exact = Decimal(repr(number)) == Decimal(text)
+    except (ArithmeticError, ValueError):
+        exact = False
+    return number if exact else RoundedFloat(number)
+
+
+def is_yes(value):
+    """True only for a real yes: true, 1, or the words true/1/yes/on. The text
+    "false" is not a yes just because it is not empty."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, RoundedFloat):
+        return False
+    if isinstance(value, (int, float)):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return False
+
+
+def is_no(value):
+    """True only for a real no: false, 0, or the words false/0/no/off.
+    Anything else, a missing or empty value included, is neither a yes nor
+    a no."""
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, RoundedFloat):
+        return False
+    if isinstance(value, (int, float)):
+        return value == 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("false", "0", "no", "off")
+    return False
+
+
 def fetch_mux_attack():
     """
     Read the authoritative LIVE aiAttack object directly from 5tratMux.
 
     Returns:
       dict  = active attack
-      {}    = valid response, no active attack
-      None  = API/network failure
+      {}    = valid response that explicitly says no attack is active
+      None  = API/network failure, or an "active" value that is neither yes nor no
     """
     payload = http_get_json(
         MUX_STATUS_URL,
@@ -604,10 +717,23 @@ def fetch_mux_attack():
     attack = payload.get("aiAttack")
 
     if not isinstance(attack, dict):
-        return {}
+        # No attack object, or something that is not one: this says nothing
+        # either way. Only an explicit "not active" ends the attack page
+        # early; otherwise a page on show runs to the end of its countdown.
+        return None
 
-    if not attack.get("active"):
-        return {}
+    if not is_yes(attack.get("active")):
+        # A clear no ends the attack page. A value that is neither a yes nor
+        # a no (missing, null and empty included) says nothing either way:
+        # treat it as a failed read, so an
+        # attack already on show is kept (and marked as not updating) rather
+        # than cleared on the strength of something unreadable.
+        return {} if is_no(attack.get("active")) else None
+
+    if mux_deadline(attack.get("endsAt")) is None:
+        # Active, but with no usable end time: it cannot replace an attack
+        # already on show, whose countdown is still good.
+        return None
 
     # Keep only what the display shows, as plain small values. The rest of
     # the reply is dropped here, so nothing large or unexpected is cached.
@@ -618,29 +744,61 @@ def fetch_mux_attack():
             kept[field] = value
         elif isinstance(value, str):
             kept[field] = value[:64]
+    # The end time is kept as the number that was checked above, in seconds,
+    # so the countdown uses exactly what was validated.
+    kept["endsAt"] = mux_deadline(attack.get("endsAt"))
     workers = attack.get("workerIds")
     # The display shows how many workers there are, never their names.
     kept["workerCount"] = len(workers) if isinstance(workers, list) else 0
+    # When 5tratMux last confirmed this attack. A later failed read keeps the
+    # snapshot but not this stamp, so the page can say it is not live.
+    kept["confirmedAt"] = time.monotonic()
     return kept
 
 
-def mux_remaining_seconds(attack):
-    if not isinstance(attack, dict):
-        return 0
-
+def mux_attack_unconfirmed(attack, now=None):
+    """True when the attack on show is a remembered one, not a live reading:
+    the latest poll failed, or 5tratMux has not confirmed it for
+    MUX_UNCONFIRMED_SECONDS (the poller itself may have stopped)."""
+    if not isinstance(attack, dict) or attack.get("unconfirmed"):
+        return True
     try:
-        ends_at = float(attack.get("endsAt") or 0)
+        confirmed = float(attack.get("confirmedAt"))
+    except (AttributeError, TypeError, ValueError):
+        return True
+    age = (time.monotonic() if now is None else now) - confirmed
+    return not (0 <= age <= MUX_UNCONFIRMED_SECONDS)
 
-        if ends_at > 1_000_000_000_000:
-            ends_at /= 1000.0
 
-        if ends_at > 0:
-            return max(0, int(ends_at - time.time()))
+def mux_deadline(value):
+    """When an attack ends, in seconds since the epoch, or None if the value
+    is not a usable time (5tratMux may give seconds or milliseconds)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        ends_at = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(ends_at) or ends_at <= 0:
+        return None
+    return ends_at / 1000.0 if ends_at > 1_000_000_000_000 else ends_at
 
-    except Exception:
-        pass
 
-    return 0
+def mux_time_left(attack):
+    """Seconds until a cached attack ends, exactly (may be a fraction, never
+    below zero). A cached attack holds endsAt already in seconds, as
+    fetch_mux_attack stored it: the unit is worked out once, on the way in."""
+    if not isinstance(attack, dict):
+        return 0.0
+    ends_at = attack.get("endsAt")
+    if isinstance(ends_at, bool) or not isinstance(ends_at, (int, float)) or not math.isfinite(ends_at):
+        return 0.0
+    return max(0.0, ends_at - time.time())
+
+
+def mux_remaining_seconds(attack):
+    """Whole seconds left, for showing the countdown."""
+    return int(mux_time_left(attack))
 
 
 def fmt_mux_time(seconds):
@@ -691,7 +849,11 @@ def page_mux_attack(night, attack):
     remaining = mux_remaining_seconds(attack)
 
     # 128x64 OLED layout
-    center_text(0, "MUX  ATTACK", FONT)
+    # A snapshot kept through failed reads is not live: say so in the title.
+    if mux_attack_unconfirmed(attack):
+        center_text(0, MUX_UNCONFIRMED_TITLE, FONT_S)
+    else:
+        center_text(0, "MUX  ATTACK", FONT)
 
     if coin:
         draw.text(
@@ -755,7 +917,7 @@ class Telemetry:
     which swaps whole objects in; the render loop only reads."""
 
     def __init__(self):
-        self.active_coins = []                            # written by poll_pools
+        self.active_coins = ActiveCoins(pending=True)     # written by poll_pools
         self.network = ("no-ip", (False, None, "", ""))   # written by poll_network
         self.mux_attack = None                            # written by poll_mux
         self.pools_ready = threading.Event()
@@ -768,12 +930,24 @@ TELEMETRY = Telemetry()
 def poll_mux():
     new_mux_attack = fetch_mux_attack()
 
+    if (new_mux_attack and mux_time_left(new_mux_attack) <= 0
+            and mux_time_left(TELEMETRY.mux_attack) > 0):
+        # "Active", but with an end time already past, while the attack on
+        # show still has time to run: a late or inconsistent reply. It does
+        # not replace a good countdown; only an explicit "not active" ends
+        # the page early.
+        new_mux_attack = None
+
     # None means communication error:
     # keep the existing cached attack until its timer expires.
     if new_mux_attack is not None:
         TELEMETRY.mux_attack = new_mux_attack if new_mux_attack else None
-    elif mux_remaining_seconds(TELEMETRY.mux_attack) <= 0:
+    elif mux_time_left(TELEMETRY.mux_attack) <= 0:
         TELEMETRY.mux_attack = None
+    elif not TELEMETRY.mux_attack.get("unconfirmed"):
+        # Kept, but no longer confirmed: say so from the very next frame. A
+        # new object is swapped in whole; the one on show is never changed.
+        TELEMETRY.mux_attack = dict(TELEMETRY.mux_attack, unconfirmed=True)
 
 
 def poll_pools():
@@ -825,7 +999,7 @@ def main():
             # Real MUX attacks temporarily take over the OLED until the
             # countdown reaches zero locally. An expired snapshot is simply
             # skipped here; only the poller threads write TELEMETRY.
-            if mux_attack is not None and mux_remaining_seconds(mux_attack) > 0:
+            if mux_attack is not None and mux_time_left(mux_attack) > 0:
                 page_mux_attack(night, mux_attack)
                 safe_display()
                 time.sleep(REFRESH_NIGHT if night else REFRESH_DAY)
