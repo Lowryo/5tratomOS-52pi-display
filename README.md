@@ -104,6 +104,8 @@ After editing, restart the service:
 sudo systemctl restart 5tratum-oled.service
 ```
 
+Then check that the pools still answer: a running service does not mean every pool was reached. Within a minute the main page shows `ACTIVE: n`; if it shows `(k n/a)` after the count, `k` pools did not answer. In that case check each `COINS` entry: a pool written as a host name instead of a numeric address is never asked, and a pool whose API is down or at another port does not answer either.
+
 Running the installer again replaces `oled.py`, so keep a note of any changes you make.
 
 ## Uninstall
