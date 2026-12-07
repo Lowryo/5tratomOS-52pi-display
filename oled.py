@@ -12,6 +12,7 @@ import threading
 import socket
 import http.client
 import ipaddress
+from decimal import Decimal
 from urllib.parse import urlsplit
 
 from PIL import Image, ImageDraw, ImageFont
@@ -423,7 +424,7 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
             if size > max_bytes:
                 return None
             chunks.append(chunk)
-        parsed = json.loads(b"".join(chunks).decode("utf-8"))
+        parsed = json.loads(b"".join(chunks).decode("utf-8"), parse_float=json_float)
         if cut.is_set() or time.monotonic() > deadline:
             return None     # a late answer is not used
         return parsed
@@ -629,11 +630,31 @@ MUX_COIN_NAMES = {
 }
 
 
+class RoundedFloat(float):
+    """A number from a reply that a float could not hold exactly, so its
+    value here is only close to what was written. Fine as a measurement;
+    never taken as an exact 0 or 1."""
+
+
+def json_float(text):
+    """parse_float hook: an ordinary float when that is exactly what was
+    written, otherwise a RoundedFloat. 1e-400 is not zero and
+    0.99999999999999999 is not one, though a float rounds them so."""
+    number = float(text)
+    try:
+        exact = Decimal(repr(number)) == Decimal(text)
+    except (ArithmeticError, ValueError):
+        exact = False
+    return number if exact else RoundedFloat(number)
+
+
 def is_yes(value):
     """True only for a real yes: true, 1, or the words true/1/yes/on. The text
     "false" is not a yes just because it is not empty."""
     if isinstance(value, bool):
         return value
+    if isinstance(value, RoundedFloat):
+        return False
     if isinstance(value, (int, float)):
         return value == 1
     if isinstance(value, str):
@@ -647,6 +668,8 @@ def is_no(value):
     a no."""
     if isinstance(value, bool):
         return not value
+    if isinstance(value, RoundedFloat):
+        return False
     if isinstance(value, (int, float)):
         return value == 0
     if isinstance(value, str):
@@ -660,7 +683,7 @@ def fetch_mux_attack():
 
     Returns:
       dict  = active attack
-      {}    = valid response, no active attack
+      {}    = valid response that explicitly says no attack is active
       None  = API/network failure, or an "active" value that is neither yes nor no
     """
     payload = http_get_json(
@@ -677,7 +700,10 @@ def fetch_mux_attack():
     attack = payload.get("aiAttack")
 
     if not isinstance(attack, dict):
-        return {}
+        # No attack object, or something that is not one: this says nothing
+        # either way. Only an explicit "not active" ends the attack page
+        # early; otherwise a page on show runs to the end of its countdown.
+        return None
 
     if not is_yes(attack.get("active")):
         # A clear no ends the attack page. A value that is neither a yes nor
@@ -686,6 +712,11 @@ def fetch_mux_attack():
         # attack already on show is kept (and marked as not updating) rather
         # than cleared on the strength of something unreadable.
         return {} if is_no(attack.get("active")) else None
+
+    if mux_deadline(attack.get("endsAt")) is None:
+        # Active, but with no usable end time: it cannot replace an attack
+        # already on show, whose countdown is still good.
+        return None
 
     # Keep only what the display shows, as plain small values. The rest of
     # the reply is dropped here, so nothing large or unexpected is cached.
@@ -719,23 +750,27 @@ def mux_attack_unconfirmed(attack, now=None):
     return not (0 <= age <= MUX_UNCONFIRMED_SECONDS)
 
 
+def mux_deadline(value):
+    """When an attack ends, in seconds since the epoch, or None if the value
+    is not a usable time (5tratMux may give seconds or milliseconds)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        ends_at = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(ends_at) or ends_at <= 0:
+        return None
+    return ends_at / 1000.0 if ends_at > 1_000_000_000_000 else ends_at
+
+
 def mux_remaining_seconds(attack):
     if not isinstance(attack, dict):
         return 0
-
-    try:
-        ends_at = float(attack.get("endsAt") or 0)
-
-        if ends_at > 1_000_000_000_000:
-            ends_at /= 1000.0
-
-        if ends_at > 0:
-            return max(0, int(ends_at - time.time()))
-
-    except Exception:
-        pass
-
-    return 0
+    ends_at = mux_deadline(attack.get("endsAt"))
+    if ends_at is None:
+        return 0
+    return max(0, int(ends_at - time.time()))
 
 
 def fmt_mux_time(seconds):
