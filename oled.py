@@ -479,15 +479,24 @@ def mining_fetch(base_url):
     # A reply only counts as an observation of this pool if it says how many
     # workers there are. Without that, "no miners" is not known: the pool is
     # treated as not answered rather than as an empty one.
+    # A count is a whole number from 0 to MAX_WORKER_COUNT, however it is
+    # written (3, 3.0, "3"). Anything a float could only round to one, any
+    # fraction, and anything larger is not a count.
     try:
         if isinstance(wk, (bool, RoundedFloat)):
-            return None         # a count only close to a whole number is not a count
+            return None
         if isinstance(wk, float) and (not math.isfinite(wk) or wk != int(wk)):
-            return None         # infinity, NaN or a fraction is not a count
+            return None
+        if isinstance(wk, str):
+            wk = wk.strip()
+            if not re.fullmatch(r"[0-9]{1,7}", wk):
+                return None
+        elif not isinstance(wk, (int, float)):
+            return None
         wk = int(wk)
     except Exception:
         return None
-    if wk < 0:
+    if not 0 <= wk <= MAX_WORKER_COUNT:
         return None
 
     wa = obj.get("workers_api", {}) if isinstance(obj.get("workers_api"), dict) else {}
@@ -630,6 +639,9 @@ MUX_COIN_NAMES = {
 }
 
 
+MAX_WORKER_COUNT = 1_000_000
+
+
 class RoundedFloat(float):
     """A number from a reply that a float could not hold exactly, so its
     value here is only close to what was written. Fine as a measurement;
@@ -767,13 +779,21 @@ def mux_deadline(value):
     return ends_at / 1000.0 if ends_at > 1_000_000_000_000 else ends_at
 
 
-def mux_remaining_seconds(attack):
+def mux_time_left(attack):
+    """Seconds until a cached attack ends, exactly (may be a fraction, never
+    below zero). A cached attack holds endsAt already in seconds, as
+    fetch_mux_attack stored it: the unit is worked out once, on the way in."""
     if not isinstance(attack, dict):
-        return 0
-    ends_at = mux_deadline(attack.get("endsAt"))
-    if ends_at is None:
-        return 0
-    return max(0, int(ends_at - time.time()))
+        return 0.0
+    ends_at = attack.get("endsAt")
+    if isinstance(ends_at, bool) or not isinstance(ends_at, (int, float)) or not math.isfinite(ends_at):
+        return 0.0
+    return max(0.0, ends_at - time.time())
+
+
+def mux_remaining_seconds(attack):
+    """Whole seconds left, for showing the countdown."""
+    return int(mux_time_left(attack))
 
 
 def fmt_mux_time(seconds):
@@ -905,8 +925,8 @@ TELEMETRY = Telemetry()
 def poll_mux():
     new_mux_attack = fetch_mux_attack()
 
-    if (new_mux_attack and mux_remaining_seconds(new_mux_attack) <= 0
-            and mux_remaining_seconds(TELEMETRY.mux_attack) > 0):
+    if (new_mux_attack and mux_time_left(new_mux_attack) <= 0
+            and mux_time_left(TELEMETRY.mux_attack) > 0):
         # "Active", but with an end time already past, while the attack on
         # show still has time to run: a late or inconsistent reply. It does
         # not replace a good countdown; only an explicit "not active" ends
@@ -917,7 +937,7 @@ def poll_mux():
     # keep the existing cached attack until its timer expires.
     if new_mux_attack is not None:
         TELEMETRY.mux_attack = new_mux_attack if new_mux_attack else None
-    elif mux_remaining_seconds(TELEMETRY.mux_attack) <= 0:
+    elif mux_time_left(TELEMETRY.mux_attack) <= 0:
         TELEMETRY.mux_attack = None
     elif not TELEMETRY.mux_attack.get("unconfirmed"):
         # Kept, but no longer confirmed: say so from the very next frame. A
@@ -974,7 +994,7 @@ def main():
             # Real MUX attacks temporarily take over the OLED until the
             # countdown reaches zero locally. An expired snapshot is simply
             # skipped here; only the poller threads write TELEMETRY.
-            if mux_attack is not None and mux_remaining_seconds(mux_attack) > 0:
+            if mux_attack is not None and mux_time_left(mux_attack) > 0:
                 page_mux_attack(night, mux_attack)
                 safe_display()
                 time.sleep(REFRESH_NIGHT if night else REFRESH_DAY)
