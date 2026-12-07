@@ -610,6 +610,8 @@ def page_network(night):
 # ----------------------------
 MUX_STATUS_URL = "http://127.0.0.1:21222/api/status?compact=1"
 MUX_POLL_SECONDS = 5.0
+MUX_UNCONFIRMED_SECONDS = 20.0      # after this long without a good read, the attack page says so
+MUX_UNCONFIRMED_TITLE = "ATTACK (NO UPDATE)"
 MUX_HTTP_TIMEOUT = 12.0        # 5tratMux can take 9 s or more to start answering
 MUX_HTTP_TOTAL_SECONDS = 15.0
 
@@ -679,7 +681,21 @@ def fetch_mux_attack():
     workers = attack.get("workerIds")
     # The display shows how many workers there are, never their names.
     kept["workerCount"] = len(workers) if isinstance(workers, list) else 0
+    # When 5tratMux last confirmed this attack. A later failed read keeps the
+    # snapshot but not this stamp, so the page can say it is not live.
+    kept["confirmedAt"] = time.monotonic()
     return kept
+
+
+def mux_attack_unconfirmed(attack, now=None):
+    """True when the attack on show has not been confirmed by 5tratMux for
+    MUX_UNCONFIRMED_SECONDS: it is a remembered attack, not a live reading."""
+    try:
+        confirmed = float(attack.get("confirmedAt"))
+    except (AttributeError, TypeError, ValueError):
+        return True
+    age = (time.monotonic() if now is None else now) - confirmed
+    return not (0 <= age <= MUX_UNCONFIRMED_SECONDS)
 
 
 def mux_remaining_seconds(attack):
@@ -749,7 +765,11 @@ def page_mux_attack(night, attack):
     remaining = mux_remaining_seconds(attack)
 
     # 128x64 OLED layout
-    center_text(0, "MUX  ATTACK", FONT)
+    # A snapshot kept through failed reads is not live: say so in the title.
+    if mux_attack_unconfirmed(attack):
+        center_text(0, MUX_UNCONFIRMED_TITLE, FONT_S)
+    else:
+        center_text(0, "MUX  ATTACK", FONT)
 
     if coin:
         draw.text(
