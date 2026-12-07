@@ -21,8 +21,8 @@ SERVICE="${APP}.service"
 # to this one script. tools/update-checksums.sh rewrites the two SHA256 lines
 # and checks them against that commit.
 RELEASE="v1.0.1"
-PINNED_COMMIT="c775ad8e33aa0a511d49125dfd0ecdae179b97aa"
-SHA256_OLED_PY="59d69c66e7a29f153f733c67d3436408358c5936e16c33ffe1b2bb382a2ab36a"
+PINNED_COMMIT="a55105ba19d481434a6e7eb0f184ae6834b5ce53"
+SHA256_OLED_PY="8bbfd9eb7c0c9a430128fb3d6185b606e6bb9cc8d257baeaf7d221af7e56d12e"
 SHA256_SERVICE="49b060dea53f8b3e97d7553b1658666b27e41b92956e038280119b277c1e6bee"
 
 DEFAULT_INSTALL_DIR="/opt/${APP}"
