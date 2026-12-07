@@ -104,7 +104,15 @@ After editing, restart the service:
 sudo systemctl restart 5tratum-oled.service
 ```
 
-Then check that the pools still answer: a running service does not mean every pool was reached. Within a minute the main page shows `ACTIVE: n`; if it shows `(k n/a)` after the count, `k` pools did not answer. In that case check each `COINS` entry: a pool written as a host name instead of a numeric address is never asked, and a pool whose API is down or at another port does not answer either.
+Then check that the pools still answer: a running service does not mean every pool was reached. The quickest check does not depend on what the display is showing. Ask each `COINS` address yourself, using the same path the display reads (change the ports to match your settings):
+
+```bash
+for port in 21223 21212 21215 21213 21220 21226; do
+  printf '%s: ' "$port"; curl -s -m 3 -o /dev/null -w '%{http_code}\n' "http://127.0.0.1:${port}/api/pool"
+done
+```
+
+`200` means that pool answered; `000` means it did not. On the display itself, the main page shows `ACTIVE: n`, and `(k n/a)` after the count means `k` pools did not answer. The main page appears within a minute of a restart unless a 5tratMux attack is running; then the attack page is shown instead (marked `NO UPDATE` if 5tratMux stops confirming it) until the attack's end time. A pool written as a host name instead of a numeric address is never asked, and a pool whose API is down or at another port does not answer either.
 
 Running the installer again replaces `oled.py`, so keep a note of any changes you make.
 
