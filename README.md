@@ -104,77 +104,98 @@ After editing, restart the service:
 sudo systemctl restart 5tratum-oled.service
 ```
 
-Then check that the pools still answer: a running service does not mean every pool was reached. The check below reads the `COINS` list from the program file the service actually runs, then asks each configured address the way the display does: numeric addresses only, no redirects, half a second per network step, two seconds per pool, at most 1 MB read, and the same rule for the worker count (a whole number from 0 to 1,000,000). It sends nothing to the panel and does not touch the running service.
+Then check that the pools still answer: a running service does not mean every pool was reached. The check below reads the `COINS` list from the program file the service actually runs, then asks each configured address the way the display does: numeric addresses only, no redirects, half a second per network step, two seconds per pool in all, at most 1 MB read, and the same rule for the worker count (a whole number from 0 to 1,000,000, read exactly). One pool's trouble does not stop the others being checked. It sends nothing to the panel and does not touch the running service.
 
 ```bash
 OLED_PY="$(systemctl cat 5tratum-oled.service | sed -n 's/^ExecStart=.*"\([^"]*oled\.py\)".*/\1/p')"
 echo "checking ${OLED_PY:?could not find oled.py in the service file}"
 python3 - "$OLED_PY" <<'PY'
-import ast, http.client, ipaddress, json, re, sys, time
+import ast, http.client, ipaddress, json, re, socket, sys, threading, time
+from decimal import Decimal
 from urllib.parse import urlsplit
 tree = ast.parse(open(sys.argv[1]).read())
 coins = next(ast.literal_eval(node.value) for node in tree.body
              if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "COINS")
 
 def count(value):
+    # Numbers are read exactly, so 2.9999999999999999 is not taken for 3.
     if isinstance(value, bool):
         return None
-    if isinstance(value, float) and value.is_integer():
-        value = int(value)
-    if isinstance(value, str) and re.fullmatch(r"\s*[0-9]{1,64}\s*", value):
+    if isinstance(value, Decimal):
+        value = int(value) if value == value.to_integral_value() else None
+    elif isinstance(value, str) and re.fullmatch(r"\s*[0-9]{1,64}\s*", value):
         value = int(value)
     return value if isinstance(value, int) and 0 <= value <= 1_000_000 else None
 
-for coin in coins:
-    url = coin["base"] + "/api/pool"
+def ask(url):
     parts = urlsplit(url)
+    if parts.scheme != "http":
+        return "NOT ASKED: only http addresses are read"
     try:
         ipaddress.ip_address(parts.hostname or "")
+        port = parts.port or 80
     except ValueError:
-        print(f"{coin['name']:6} {url}  NOT ASKED: the address is not a numeric IP")
-        continue
-    started = time.monotonic()
+        return "NOT ASKED: the address is not a numeric IP and port"
+    connection = http.client.HTTPConnection(parts.hostname, port, timeout=0.5)
+    cut = threading.Event()
+
+    def stop():          # the whole request gets 2 seconds, as on the display
+        cut.set()
+        if connection.sock is not None:
+            try:
+                connection.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+    watchdog = threading.Timer(2.0, stop)
+    watchdog.start()
     try:
-        connection = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=0.5)
         connection.request("GET", parts.path or "/", headers={"User-Agent": "oled"})
         reply = connection.getresponse()
         body = b""
-        while len(body) <= 1_000_000 and time.monotonic() - started <= 2.0:
-            chunk = reply.read(65536)
+        while len(body) <= 1_000_000:
+            chunk = reply.read1(65536)
             if not chunk:
                 break
             body += chunk
+    except Exception as error:
+        if cut.is_set():
+            return "NO ANSWER IN TIME (the display gives a pool 2 s in all)"
+        if isinstance(error, TimeoutError):
+            return "NO ANSWER IN TIME (the display waits 0.5 s per step)"
+        if isinstance(error, http.client.HTTPException):
+            return f"ANSWERED, NOT USABLE: broken HTTP reply ({type(error).__name__})"
+        return f"NO ANSWER ({type(error).__name__})"
+    finally:
+        watchdog.cancel()
         connection.close()
-    except TimeoutError:
-        print(f"{coin['name']:6} {url}  NO ANSWER IN TIME (the display waits 0.5 s per step)")
-        continue
-    except OSError as error:
-        print(f"{coin['name']:6} {url}  NO ANSWER ({type(error).__name__})")
-        continue
-    took = time.monotonic() - started
-    if took > 2.0:
-        print(f"{coin['name']:6} {url}  TOO SLOW ({took:.1f} s; the display gives up after 2 s)")
-    elif 300 <= reply.status < 400:
-        print(f"{coin['name']:6} {url}  ANSWERED, NOT USABLE: HTTP {reply.status} redirect (the display does not follow redirects)")
-    elif reply.status != 200:
-        print(f"{coin['name']:6} {url}  ANSWERED, NOT USABLE: HTTP {reply.status}")
-    elif len(body) > 1_000_000:
-        print(f"{coin['name']:6} {url}  ANSWERED, NOT USABLE: reply larger than 1 MB")
-    else:
-        try:
-            data = json.loads(body)
-        except ValueError:
-            print(f"{coin['name']:6} {url}  ANSWERED, NOT USABLE: the reply is not JSON")
-            continue
-        workers = count(data.get("workers")) if isinstance(data, dict) else None
-        if workers is None:
-            print(f"{coin['name']:6} {url}  ANSWERED, NOT USABLE: no usable worker count")
-        else:
-            print(f"{coin['name']:6} {url}  OK, workers = {workers}")
+    if cut.is_set():
+        return "NO ANSWER IN TIME (the display gives a pool 2 s in all)"
+    if 300 <= reply.status < 400:
+        return f"ANSWERED, NOT USABLE: HTTP {reply.status} redirect (the display does not follow redirects)"
+    if reply.status != 200:
+        return f"ANSWERED, NOT USABLE: HTTP {reply.status}"
+    if len(body) > 1_000_000:
+        return "ANSWERED, NOT USABLE: reply larger than 1 MB"
+    try:
+        data = json.loads(body, parse_float=Decimal, parse_int=int)
+    except ValueError:
+        return "ANSWERED, NOT USABLE: the reply is not JSON"
+    workers = count(data.get("workers")) if isinstance(data, dict) else None
+    if workers is None:
+        return "ANSWERED, NOT USABLE: no usable worker count"
+    return f"OK, workers = {workers}"
+
+for coin in coins:
+    url = str(coin.get("base", "")) + "/api/pool"
+    try:
+        result = ask(url)
+    except Exception as error:      # one pool's trouble never stops the others being checked
+        result = f"NOT CHECKED ({type(error).__name__})"
+    print(f"{coin.get('name', '?'):6} {url}  {result}")
 PY
 ```
 
-`OK` means the display can use that pool's reply. `NO ANSWER` means nothing answered at that address, and `NO ANSWER IN TIME` that it did not answer within the display's limits. `ANSWERED, NOT USABLE` and `TOO SLOW` mean something answered but the display counts the pool as not answering. This is a close copy of the display's rules for reading a pool, not the display itself: if it says `OK` and the display still shows the pool as `n/a`, the display's own verdict is the one that counts.
+`OK` means the reply passed the same checks the display makes. `NO ANSWER` means nothing answered at that address, and `NO ANSWER IN TIME` that it did not answer within the display's limits. `ANSWERED, NOT USABLE` and `TOO SLOW` mean something answered but the display counts the pool as not answering. This is a close copy of the display's rules for reading a pool, not the display itself: if it says `OK` and the display still shows the pool as `n/a`, the display's own verdict is the one that counts.
 
 On the display itself, the main page shows `ACTIVE: n`, and `(k n/a)` after the count means `k` pools gave no usable reply. The main page can be held off by an attack page: one 5tratMux reported as running, or one it has since stopped confirming (marked `NO UPDATE`). That page stays until the attack's end time or until 5tratMux says no attack is running, so after a restart the main page may take that long to return. The check above does not wait for it.
 
