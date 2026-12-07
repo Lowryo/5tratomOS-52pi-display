@@ -373,8 +373,13 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
     connection at that moment, so a slow server cannot hold a poller longer.
     Only plain http addresses with a numeric IP host are read, so no name
     lookup can add time, and redirects are not followed. A reply with broken
-    text is rejected, not repaired, and a reply that is only finished after
-    the deadline is not returned.
+    text is rejected, not repaired.
+
+    What is promised: the network part ends by the deadline, and an answer
+    that is only ready after the deadline is thrown away. Turning the bytes
+    into JSON is not interruptible; its time is bounded by `max_bytes`, so
+    the caller can get its None a little after the deadline, never a late
+    answer.
     """
     deadline = time.monotonic() + total
     cut = threading.Event()
@@ -470,10 +475,19 @@ def mining_fetch(base_url):
     nd = obj.get("network_difficulty")
     ls = None
 
+    # A reply only counts as an observation of this pool if it says how many
+    # workers there are. Without that, "no miners" is not known: the pool is
+    # treated as not answered rather than as an empty one.
+    if isinstance(wk, bool):
+        return None
+    if isinstance(wk, float) and wk != int(wk):
+        return None
     try:
         wk = int(wk)
     except Exception:
-        wk = 0
+        return None
+    if wk < 0:
+        return None
 
     wa = obj.get("workers_api", {}) if isinstance(obj.get("workers_api"), dict) else {}
 
@@ -510,10 +524,11 @@ class ActiveCoins(list):
     """The pools with a miner on them, plus how many pools did not answer.
     Without that count, "every pool failed" looks the same as "no miners"."""
 
-    def __init__(self, active=(), unanswered=0, total=0):
+    def __init__(self, active=(), unanswered=0, total=0, pending=False):
         super().__init__(active)
         self.unanswered = unanswered
         self.total = total
+        self.pending = pending      # True until the first round of polls is in
 
 
 def get_active_coins():
@@ -546,6 +561,10 @@ def page_main(night, active):
     center_text(16, now_local().strftime("%d/%m %H:%M"), FONT_S)
     unanswered = getattr(active, "unanswered", 0)
     total = getattr(active, "total", 0)
+    if getattr(active, "pending", False):
+        center_text(32, "ACTIVE: ...", FONT_S)
+        center_text(48, "Checking pools", FONT_S)       # nothing is known yet
+        return
     if unanswered:
         center_text(32, f"ACTIVE: {len(active)} ({unanswered} n/a)", FONT_S)
     else:
@@ -790,7 +809,7 @@ class Telemetry:
     which swaps whole objects in; the render loop only reads."""
 
     def __init__(self):
-        self.active_coins = ActiveCoins()                 # written by poll_pools
+        self.active_coins = ActiveCoins(pending=True)     # written by poll_pools
         self.network = ("no-ip", (False, None, "", ""))   # written by poll_network
         self.mux_attack = None                            # written by poll_mux
         self.pools_ready = threading.Event()
