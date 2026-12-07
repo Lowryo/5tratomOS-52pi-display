@@ -26,7 +26,8 @@ NIGHT_START_HOUR = 23
 NIGHT_END_HOUR = 7
 HTTP_TIMEOUT = 0.5          # per socket operation, pool APIs
 HTTP_TOTAL_SECONDS = 2.0    # whole request, pool APIs
-HTTP_MAX_BYTES = 32_000_000  # largest reply accepted; 5tratMux status alone is over 1.5 MB
+HTTP_MAX_BYTES = 1_000_000  # largest reply accepted from a pool
+MUX_HTTP_MAX_BYTES = 32_000_000  # 5tratMux only: its status alone is over 1.5 MB
 MINING_POLL_SECONDS = 5.0
 NETWORK_POLL_SECONDS = 5.0
 INIT_RETRY_SECONDS = 5.0
@@ -361,7 +362,8 @@ def _cut_connection(sock, cut):
         pass
 
 
-def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user_agent="oled"):
+def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user_agent="oled",
+                  max_bytes=HTTP_MAX_BYTES):
     """GET url and parse the JSON reply; None on any failure.
 
     `timeout` bounds each socket operation. `total` bounds the whole request:
@@ -404,7 +406,7 @@ def http_get_json(url: str, timeout=HTTP_TIMEOUT, total=HTTP_TOTAL_SECONDS, user
                     return None     # the reply promised more than it sent
                 break
             size += len(chunk)
-            if size > HTTP_MAX_BYTES:
+            if size > max_bytes:
                 return None
             chunks.append(chunk)
         return json.loads(b"".join(chunks).decode("utf-8", errors="ignore"))
@@ -592,6 +594,7 @@ def fetch_mux_attack():
         timeout=MUX_HTTP_TIMEOUT,
         total=MUX_HTTP_TOTAL_SECONDS,
         user_agent="5tratum-oled",
+        max_bytes=MUX_HTTP_MAX_BYTES,
     )
 
     if not isinstance(payload, dict):
