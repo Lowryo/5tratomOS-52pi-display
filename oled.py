@@ -480,8 +480,8 @@ def mining_fetch(base_url):
     # workers there are. Without that, "no miners" is not known: the pool is
     # treated as not answered rather than as an empty one.
     try:
-        if isinstance(wk, bool):
-            return None
+        if isinstance(wk, (bool, RoundedFloat)):
+            return None         # a count only close to a whole number is not a count
         if isinstance(wk, float) and (not math.isfinite(wk) or wk != int(wk)):
             return None         # infinity, NaN or a fraction is not a count
         wk = int(wk)
@@ -727,6 +727,9 @@ def fetch_mux_attack():
             kept[field] = value
         elif isinstance(value, str):
             kept[field] = value[:64]
+    # The end time is kept as the number that was checked above, in seconds,
+    # so the countdown uses exactly what was validated.
+    kept["endsAt"] = mux_deadline(attack.get("endsAt"))
     workers = attack.get("workerIds")
     # The display shows how many workers there are, never their names.
     kept["workerCount"] = len(workers) if isinstance(workers, list) else 0
@@ -901,6 +904,14 @@ TELEMETRY = Telemetry()
 
 def poll_mux():
     new_mux_attack = fetch_mux_attack()
+
+    if (new_mux_attack and mux_remaining_seconds(new_mux_attack) <= 0
+            and mux_remaining_seconds(TELEMETRY.mux_attack) > 0):
+        # "Active", but with an end time already past, while the attack on
+        # show still has time to run: a late or inconsistent reply. It does
+        # not replace a good countdown; only an explicit "not active" ends
+        # the page early.
+        new_mux_attack = None
 
     # None means communication error:
     # keep the existing cached attack until its timer expires.
