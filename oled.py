@@ -27,7 +27,8 @@ NIGHT_END_HOUR = 7
 HTTP_TIMEOUT = 0.5          # per socket operation, pool APIs
 HTTP_TOTAL_SECONDS = 2.0    # whole request, pool APIs
 HTTP_MAX_BYTES = 1_000_000  # largest reply accepted from a pool
-MUX_HTTP_MAX_BYTES = 32_000_000  # 5tratMux only: its status alone is over 1.5 MB
+MUX_HTTP_MAX_BYTES = 8_000_000  # 5tratMux only: its status is over 1.5 MB; this leaves room to grow
+MUX_ATTACK_FIELDS = ("active", "endsAt", "targetId", "targetName", "awardedHashrate", "compatibleHashrate")
 MINING_POLL_SECONDS = 5.0
 NETWORK_POLL_SECONDS = 5.0
 INIT_RETRY_SECONDS = 5.0
@@ -608,7 +609,19 @@ def fetch_mux_attack():
     if not attack.get("active"):
         return {}
 
-    return attack
+    # Keep only what the display shows, as plain small values. The rest of
+    # the reply is dropped here, so nothing large or unexpected is cached.
+    kept = {}
+    for field in MUX_ATTACK_FIELDS:
+        value = attack.get(field)
+        if isinstance(value, (bool, int, float)):
+            kept[field] = value
+        elif isinstance(value, str):
+            kept[field] = value[:64]
+    workers = attack.get("workerIds")
+    # The display shows how many workers there are, never their names.
+    kept["workerCount"] = len(workers) if isinstance(workers, list) else 0
+    return kept
 
 
 def mux_remaining_seconds(attack):
@@ -670,11 +683,9 @@ def page_mux_attack(night, attack):
     else:
         fleet_pct = 0.0
 
-    workers = attack.get("workerIds") or []
-
-    if isinstance(workers, list):
-        worker_count = len(workers)
-    else:
+    try:
+        worker_count = max(0, int(attack.get("workerCount") or 0))
+    except (TypeError, ValueError):
         worker_count = 0
 
     remaining = mux_remaining_seconds(attack)
