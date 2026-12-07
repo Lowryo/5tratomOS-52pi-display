@@ -43,7 +43,7 @@ Open a terminal on the Pi as your normal user and run:
 curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main/install.sh | bash
 ```
 
-That installs release `v1.0.1`. The installer downloads the program files from one fixed commit and checks them against SHA-256 values built into it, so nothing is installed if a file does not match.
+That installs release `v1.1.0`. The installer downloads the program files from one fixed commit and checks them against SHA-256 values built into it, so nothing is installed if a file does not match.
 
 Or download the repository and run the installer from it:
 
