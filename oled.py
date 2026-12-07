@@ -29,7 +29,6 @@ HTTP_TOTAL_SECONDS = 2.0    # whole request, pool APIs
 HTTP_MAX_BYTES = 1_000_000  # largest reply accepted from a pool
 MUX_HTTP_MAX_BYTES = 8_000_000  # 5tratMux only: its status is over 1.5 MB; this leaves room to grow
 MUX_ATTACK_FIELDS = ("active", "endsAt", "targetId", "targetName", "awardedHashrate", "compatibleHashrate")
-MUX_MAX_WORKER_IDS = 32         # worker names kept from an attack
 MINING_POLL_SECONDS = 5.0
 NETWORK_POLL_SECONDS = 5.0
 INIT_RETRY_SECONDS = 5.0
@@ -620,8 +619,8 @@ def fetch_mux_attack():
         elif isinstance(value, str):
             kept[field] = value[:64]
     workers = attack.get("workerIds")
-    if isinstance(workers, list):
-        kept["workerIds"] = [str(w)[:32] for w in workers[:MUX_MAX_WORKER_IDS] if isinstance(w, (str, int))]
+    # The display shows how many workers there are, never their names.
+    kept["workerCount"] = len(workers) if isinstance(workers, list) else 0
     return kept
 
 
@@ -684,11 +683,9 @@ def page_mux_attack(night, attack):
     else:
         fleet_pct = 0.0
 
-    workers = attack.get("workerIds") or []
-
-    if isinstance(workers, list):
-        worker_count = len(workers)
-    else:
+    try:
+        worker_count = max(0, int(attack.get("workerCount") or 0))
+    except (TypeError, ValueError):
         worker_count = 0
 
     remaining = mux_remaining_seconds(attack)
