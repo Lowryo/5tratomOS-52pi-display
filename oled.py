@@ -10,6 +10,7 @@ import signal
 import subprocess
 import threading
 import queue
+import contextlib
 import socket
 import http.client
 import ipaddress
@@ -73,33 +74,49 @@ _log_last = {}
 
 # Journal lines are handed to one writer thread through a small queue, so a
 # slow, full or closed journal pipe can never hold up or stop the display. If
-# the queue is full the line is dropped.
+# the queue is full the line is dropped. The writer uses the raw descriptor,
+# never Python's buffered sys.stderr: nothing is ever left in that buffer, so
+# stopping the program never waits on, or fails because of, the journal.
+LOG_FD = 2
 _log_queue = queue.Queue(maxsize=32)
 _log_writer = None
 _log_writer_lock = threading.Lock()
+_log_written = threading.Condition()
+_log_lines_done = 0         # lines the writer has finished with (written or failed)
 
 
 def _write_log_lines():
+    global _log_lines_done
     while True:
         line = _log_queue.get()
-        try:
-            print(line, file=sys.stderr, flush=True)
-        except Exception:
-            pass        # a journal that cannot be written to is not the display's problem
+        with contextlib.suppress(Exception):    # a journal that cannot be written to is not the display's problem
+            data = (line + "\n").encode("utf-8", "replace")
+            while data:
+                data = data[os.write(LOG_FD, data):]
+        with _log_written:
+            _log_lines_done += 1
+            _log_written.notify_all()
+
+
+def _start_log_writer():
+    """Start the writer once. The reference is kept only after it has started,
+    so a failed start is tried again on the next line."""
+    global _log_writer
+    if _log_writer is not None:
+        return
+    with _log_writer_lock:
+        if _log_writer is None:
+            writer = threading.Thread(target=_write_log_lines, name="log-writer", daemon=True)
+            writer.start()
+            _log_writer = writer
 
 
 def emit(msg):
     """Queue one journal line without waiting. Never raises."""
-    global _log_writer
-    try:
-        if _log_writer is None:
-            with _log_writer_lock:
-                if _log_writer is None:
-                    _log_writer = threading.Thread(target=_write_log_lines, name="log-writer", daemon=True)
-                    _log_writer.start()
+    with contextlib.suppress(Exception):
+        _start_log_writer()
+    with contextlib.suppress(Exception):
         _log_queue.put_nowait(f"oled: {msg}")
-    except Exception:
-        pass
 
 
 def log(key, msg, every=60.0):
@@ -119,13 +136,22 @@ signal.signal(signal.SIGTERM, _on_term)
 signal.signal(signal.SIGINT, _on_term)
 
 
+GIVE_UP_LOG_WAIT = 1.0     # seconds the last journal line may take before exiting anyway
+
+
 def give_up(msg):
     """Log and exit non-zero. The service manager starts a fresh process, which
-    is the only way the panel gets its full setup again."""
-    try:
-        print(f"oled: {msg}", file=sys.stderr, flush=True)
-    except Exception:
-        pass        # exit anyway: the service manager restarts the process
+    is the only way the panel gets its full setup again. The message is best
+    effort: the exit happens within GIVE_UP_LOG_WAIT whether or not the journal
+    takes it."""
+    with contextlib.suppress(Exception):
+        with _log_written:
+            target = _log_lines_done + _log_queue.qsize() + 1
+        emit(msg)
+        deadline = time.monotonic() + GIVE_UP_LOG_WAIT
+        with _log_written:
+            while _log_lines_done < target and time.monotonic() < deadline:
+                _log_written.wait(max(0.0, deadline - time.monotonic()))
     raise SystemExit(1)
 
 
@@ -1002,19 +1028,18 @@ TELEMETRY = Telemetry()
 def poll_mux():
     new_mux_attack = fetch_mux_attack()
 
-    if (new_mux_attack and mux_time_left(new_mux_attack) <= 0
-            and mux_time_left(TELEMETRY.mux_attack) > 0):
-        # "Active", but with an end time already past, while the attack on
-        # show still has time to run: a late or inconsistent reply. It does
-        # not replace a good countdown; only an explicit "not active" ends
-        # the page early.
+    if new_mux_attack and mux_time_left(new_mux_attack) <= 0:
+        # "Active", but with an end time already past: a late or inconsistent
+        # reply. Decided once, from one reading of the clock, and used for
+        # everything below: it is never cached, it does not replace a
+        # countdown still running (only an explicit "not active" ends the page
+        # early), and it is not a usable reading of the attack state, so it
+        # does not hold off NO MUX.
         new_mux_attack = None
 
     # 5tratMux counts as read only when the display takes the reply: a clear
-    # "no attack", or an attack it will show. An "active" attack already past
-    # its end (rejected above, or with nothing on show) is not a usable
-    # reading of the attack state, so it does not hold off NO MUX.
-    if new_mux_attack == {} or (new_mux_attack and mux_time_left(new_mux_attack) > 0):
+    # "no attack", or an attack it will show.
+    if new_mux_attack is not None:
         TELEMETRY.mux_good_at = time.monotonic()
 
     # None means communication error:
