@@ -104,11 +104,12 @@ After editing, restart the service:
 sudo systemctl restart 5tratum-oled.service
 ```
 
-Then check that the pools still answer: a running service does not mean every pool was reached. The check below reads the `COINS` list from the program file the service actually runs, then asks each configured address the way the display does: numeric addresses only, no redirects, half a second per network step, two seconds per pool in all, at most 1 MB read, and the same rule for the worker count (a whole number from 0 to 1,000,000, read exactly). One pool's trouble does not stop the others being checked. It sends nothing to the panel and does not touch the running service.
+Then check that the pools still answer: a running service does not mean every pool was reached. The check below reads the `COINS` list from the program file the running service was started with (taken from the process itself, so folders with spaces and systemd overrides are handled; the service must be running), then asks each configured address the way the display does: numeric addresses only, no redirects, half a second per network step, two seconds per pool in all, at most 1 MB read, and the same rule for the worker count (a whole number from 0 to 1,000,000, read exactly). One pool's trouble does not stop the others being checked. It sends nothing to the panel and does not touch the running service.
 
 ```bash
-OLED_PY="$(systemctl show -p ExecStart --value 5tratum-oled.service | grep -o 'argv\[\]=[^;]*' | tr ' ' '\n' | grep 'oled\.py$' | tail -1)"
-echo "checking ${OLED_PY:?could not find oled.py in the command the service runs}"
+OLED_PID="$(systemctl show -p MainPID --value 5tratum-oled.service)"
+OLED_PY="$(tr '\0' '\n' < "/proc/${OLED_PID:-0}/cmdline" 2>/dev/null | grep 'oled\.py$' | tail -1)"
+echo "checking ${OLED_PY:?the display service is not running, so the program it runs cannot be read}"
 python3 - "$OLED_PY" <<'PY'
 import ast, http.client, ipaddress, json, re, socket, sys, threading, time
 from decimal import Decimal
@@ -139,6 +140,7 @@ def ask(url):
         port = parts.port or 80
     except ValueError:
         return "NOT ASKED: the address is not a numeric IP and port"
+    started = time.monotonic()
     connection = http.client.HTTPConnection(parts.hostname, port, timeout=0.5)
     cut = threading.Event()
     held = []           # the socket itself, kept here: the connection may let go of it once the reply starts
@@ -192,6 +194,8 @@ def ask(url):
     except ValueError:      # not UTF-8, or not JSON: the display rejects both
         return "ANSWERED, NOT USABLE: the reply is not JSON"
     workers = count(data.get("workers")) if isinstance(data, dict) else None
+    if time.monotonic() - started > 2.0:     # judged after reading it, as the display does
+        return "NO ANSWER IN TIME (the display gives a pool 2 s in all)"
     if workers is None:
         return "ANSWERED, NOT USABLE: no usable worker count"
     return f"OK, workers = {workers}"
