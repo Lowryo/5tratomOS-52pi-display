@@ -9,6 +9,7 @@ import datetime
 import signal
 import subprocess
 import threading
+import queue
 import socket
 import http.client
 import ipaddress
@@ -70,12 +71,43 @@ FONT_S = load_font(10)
 _log_last = {}
 
 
+# Journal lines are handed to one writer thread through a small queue, so a
+# slow, full or closed journal pipe can never hold up or stop the display. If
+# the queue is full the line is dropped.
+_log_queue = queue.Queue(maxsize=32)
+_log_writer = None
+_log_writer_lock = threading.Lock()
+
+
+def _write_log_lines():
+    while True:
+        line = _log_queue.get()
+        try:
+            print(line, file=sys.stderr, flush=True)
+        except Exception:
+            pass        # a journal that cannot be written to is not the display's problem
+
+
+def emit(msg):
+    """Queue one journal line without waiting. Never raises."""
+    global _log_writer
+    try:
+        if _log_writer is None:
+            with _log_writer_lock:
+                if _log_writer is None:
+                    _log_writer = threading.Thread(target=_write_log_lines, name="log-writer", daemon=True)
+                    _log_writer.start()
+        _log_queue.put_nowait(f"oled: {msg}")
+    except Exception:
+        pass
+
+
 def log(key, msg, every=60.0):
     """Write to the journal (stderr), at most once per `every` seconds per key."""
     now = time.monotonic()
     if now - _log_last.get(key, -1e9) >= every:
         _log_last[key] = now
-        print(f"oled: {msg}", file=sys.stderr, flush=True)
+        emit(msg)
 
 
 def _on_term(signum, frame):
@@ -90,7 +122,10 @@ signal.signal(signal.SIGINT, _on_term)
 def give_up(msg):
     """Log and exit non-zero. The service manager starts a fresh process, which
     is the only way the panel gets its full setup again."""
-    print(f"oled: {msg}", file=sys.stderr, flush=True)
+    try:
+        print(f"oled: {msg}", file=sys.stderr, flush=True)
+    except Exception:
+        pass        # exit anyway: the service manager restarts the process
     raise SystemExit(1)
 
 
@@ -580,12 +615,12 @@ def mux_link_down(now=None):
     from start-up until the first good reply, so a 5tratMux that never
     answers is shown too. Read by the render loop, so a poller that has
     stopped altogether is caught as well."""
-    # The stamp is read before the clock: a poll that lands in between then
-    # gives a stamp at most as new as the clock, never one from its future.
+    # The clock is read first and the stamp after it, so a poll that lands in
+    # between is counted. That stamp can then be newer than the clock: it is
+    # still a fresh reply, not a lost link.
+    now = time.monotonic() if now is None else now
     last = TELEMETRY.mux_good_at
     since = TELEMETRY.started_at if last is None else last
-    now = time.monotonic() if now is None else now
-    # A stamp newer than the clock is still a fresh reply, not a lost link.
     return now - since > MUX_LINK_SECONDS
 
 
@@ -593,10 +628,9 @@ def note_mux_link(down):
     """Log when the 5tratMux link is lost and when it is back, once each."""
     if down != getattr(note_mux_link, "down", False):
         note_mux_link.down = down
-        print("oled: " + ("5tratMux has not given a usable reply for "
-                          f"{MUX_LINK_SECONDS:g} s; attacks cannot be shown"
-                          if down else "5tratMux is being read again"),
-              file=sys.stderr, flush=True)
+        emit("5tratMux has not given a usable reply for "
+             f"{MUX_LINK_SECONDS:g} s; new attacks and attack updates cannot reach the screen"
+             if down else "5tratMux is being read again")
 
 
 def page_main(night, active, mux_down=None):
@@ -967,9 +1001,6 @@ TELEMETRY = Telemetry()
 
 def poll_mux():
     new_mux_attack = fetch_mux_attack()
-    if new_mux_attack is not None:
-        # A reply the display could use, whatever it says: 5tratMux is being read.
-        TELEMETRY.mux_good_at = time.monotonic()
 
     if (new_mux_attack and mux_time_left(new_mux_attack) <= 0
             and mux_time_left(TELEMETRY.mux_attack) > 0):
@@ -978,6 +1009,13 @@ def poll_mux():
         # not replace a good countdown; only an explicit "not active" ends
         # the page early.
         new_mux_attack = None
+
+    # 5tratMux counts as read only when the display takes the reply: a clear
+    # "no attack", or an attack it will show. An "active" attack already past
+    # its end (rejected above, or with nothing on show) is not a usable
+    # reading of the attack state, so it does not hold off NO MUX.
+    if new_mux_attack == {} or (new_mux_attack and mux_time_left(new_mux_attack) > 0):
+        TELEMETRY.mux_good_at = time.monotonic()
 
     # None means communication error:
     # keep the existing cached attack until its timer expires.
