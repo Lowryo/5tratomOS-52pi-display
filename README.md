@@ -122,7 +122,10 @@ def count(value):
     if isinstance(value, bool):
         return None
     if isinstance(value, Decimal):
-        value = int(value) if value == value.to_integral_value() else None
+        # Range first: a value written as 1e1000000 is never turned into a huge integer.
+        if not (value.is_finite() and 0 <= value <= 1_000_000 and value == value.to_integral_value()):
+            return None
+        value = int(value)
     elif isinstance(value, str) and re.fullmatch(r"\s*[0-9]{1,64}\s*", value):
         value = int(value)
     return value if isinstance(value, int) and 0 <= value <= 1_000_000 else None
@@ -138,25 +141,32 @@ def ask(url):
         return "NOT ASKED: the address is not a numeric IP and port"
     connection = http.client.HTTPConnection(parts.hostname, port, timeout=0.5)
     cut = threading.Event()
+    held = []           # the socket itself, kept here: the connection may let go of it once the reply starts
 
     def stop():          # the whole request gets 2 seconds, as on the display
         cut.set()
-        if connection.sock is not None:
+        for sock in held:
             try:
-                connection.sock.shutdown(socket.SHUT_RDWR)
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
     watchdog = threading.Timer(2.0, stop)
     watchdog.start()
     try:
+        connection.connect()
+        held.append(connection.sock)
+        if cut.is_set():
+            stop()
         connection.request("GET", parts.path or "/", headers={"User-Agent": "oled"})
         reply = connection.getresponse()
         body = b""
-        while len(body) <= 1_000_000:
+        while len(body) <= 1_000_000 and not cut.is_set():
             chunk = reply.read1(65536)
             if not chunk:
                 break
             body += chunk
+        if reply.length:     # the reply said how long it was and stopped short
+            raise http.client.IncompleteRead(body, reply.length)
     except Exception as error:
         if cut.is_set():
             return "NO ANSWER IN TIME (the display gives a pool 2 s in all)"
