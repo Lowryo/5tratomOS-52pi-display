@@ -107,8 +107,8 @@ sudo systemctl restart 5tratum-oled.service
 Then check that the pools still answer: a running service does not mean every pool was reached. The check below reads the `COINS` list from the program file the service actually runs, then asks each configured address the way the display does: numeric addresses only, no redirects, half a second per network step, two seconds per pool in all, at most 1 MB read, and the same rule for the worker count (a whole number from 0 to 1,000,000, read exactly). One pool's trouble does not stop the others being checked. It sends nothing to the panel and does not touch the running service.
 
 ```bash
-OLED_PY="$(systemctl cat 5tratum-oled.service | sed -n 's/^ExecStart=.*"\([^"]*oled\.py\)".*/\1/p')"
-echo "checking ${OLED_PY:?could not find oled.py in the service file}"
+OLED_PY="$(systemctl show -p ExecStart --value 5tratum-oled.service | grep -o 'argv\[\]=[^;]*' | tr ' ' '\n' | grep 'oled\.py$' | tail -1)"
+echo "checking ${OLED_PY:?could not find oled.py in the command the service runs}"
 python3 - "$OLED_PY" <<'PY'
 import ast, http.client, ipaddress, json, re, socket, sys, threading, time
 from decimal import Decimal
@@ -157,7 +157,8 @@ def ask(url):
         held.append(connection.sock)
         if cut.is_set():
             stop()
-        connection.request("GET", parts.path or "/", headers={"User-Agent": "oled"})
+        path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        connection.request("GET", path, headers={"User-Agent": "oled", "Accept": "application/json", "Connection": "close"})
         reply = connection.getresponse()
         body = b""
         while len(body) <= 1_000_000 and not cut.is_set():
@@ -165,7 +166,7 @@ def ask(url):
             if not chunk:
                 break
             body += chunk
-        if reply.length:     # the reply said how long it was and stopped short
+        if reply.length and len(body) <= 1_000_000:     # the reply said how long it was and stopped short
             raise http.client.IncompleteRead(body, reply.length)
     except Exception as error:
         if cut.is_set():
@@ -187,8 +188,8 @@ def ask(url):
     if len(body) > 1_000_000:
         return "ANSWERED, NOT USABLE: reply larger than 1 MB"
     try:
-        data = json.loads(body, parse_float=Decimal, parse_int=int)
-    except ValueError:
+        data = json.loads(body.decode("utf-8"), parse_float=Decimal, parse_int=int)
+    except ValueError:      # not UTF-8, or not JSON: the display rejects both
         return "ANSWERED, NOT USABLE: the reply is not JSON"
     workers = count(data.get("workers")) if isinstance(data, dict) else None
     if workers is None:
@@ -205,7 +206,7 @@ for coin in coins:
 PY
 ```
 
-`OK` means the reply passed the same checks the display makes. `NO ANSWER` means nothing answered at that address, and `NO ANSWER IN TIME` that it did not answer within the display's limits. `ANSWERED, NOT USABLE` and `TOO SLOW` mean something answered but the display counts the pool as not answering. This is a close copy of the display's rules for reading a pool, not the display itself: if it says `OK` and the display still shows the pool as `n/a`, the display's own verdict is the one that counts.
+`OK` means the reply passed this check's copy of the display's rules: the same request, limits and worker-count rule. `NO ANSWER` means nothing answered at that address, and `NO ANSWER IN TIME` that it did not answer within the display's limits. `ANSWERED, NOT USABLE` and `TOO SLOW` mean something answered but the display counts the pool as not answering. This is a close copy of the display's rules for reading a pool, not the display itself: if it says `OK` and the display still shows the pool as `n/a`, the display's own verdict is the one that counts.
 
 On the display itself, the main page shows `ACTIVE: n`, and `(k n/a)` after the count means `k` pools gave no usable reply. The main page can be held off by an attack page: one 5tratMux reported as running, or one it has since stopped confirming (marked `NO UPDATE`). That page stays until the attack's end time or until 5tratMux says no attack is running, so after a restart the main page may take that long to return. The check above does not wait for it.
 
