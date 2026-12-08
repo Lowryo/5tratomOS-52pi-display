@@ -104,9 +104,11 @@ After editing, restart the service:
 sudo systemctl restart 5tratum-oled.service
 ```
 
-Then check that the pools still answer: a running service does not mean every pool was reached. The display itself is the check. On the main page, `ACTIVE: n` counts the pools with miners connected, and `(k n/a)` after it means `k` pools gave no reply the display could use. If `(k n/a)` appears, look at each `COINS` entry: a pool written as a host name instead of a numeric address is never asked, and a pool whose API is down, at another port, or answering with something other than its usual reply counts as not answering.
+Then check that the pools still answer: a running service does not mean every pool was reached. From v1.1.0 the display itself is the check. On the main page, `ACTIVE: n` counts the pools with miners connected, and `(k n/a)` after it means `k` pools gave no reply the display could use. If `(k n/a)` appears, look at each `COINS` entry: a pool written as a host name instead of a numeric address is never asked, and a pool whose API is down, at another port, or answering with something other than its usual reply counts as not answering.
 
-The main page appears within a minute of a restart, except while an attack page holds the screen: one 5tratMux reported as running, or one it has since stopped confirming (marked `NO UPDATE`). That page stays until the attack's end time or until 5tratMux says no attack is running, and the pool count can be read once the main page returns. Wait until any install, rollback or edit has finished and the service has restarted before reading it.
+Versions before v1.1.0 (v1.0.1, for example, if an install was rolled back to it) do not show `(k n/a)`, so there a missing count proves nothing. Check each pool directly instead: open `http://<pi-address>:<port>/api/pool` for each `COINS` port in a browser, and expect a short JSON reply with a `workers` number.
+
+The main page appears within a minute of a restart once the panel is ready, with two exceptions. If the panel does not answer on the I2C bus, the service keeps trying for up to five minutes before starting again, and nothing is shown meanwhile: that is a display or wiring problem, not a pool one (`journalctl -u 5tratum-oled.service` says "display not answering"). And an attack page can hold the screen: one 5tratMux reported as running, or one it has since stopped confirming (marked `NO UPDATE`), until the attack's end time or until 5tratMux says no attack is running. Read the pool count once the main page is back, and only after any install, rollback or edit has finished and the service has restarted.
 
 Running the installer again replaces `oled.py`, so keep a note of any changes you make.
 
