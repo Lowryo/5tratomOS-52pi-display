@@ -574,10 +574,37 @@ def fit_names(names, font, max_w=128):
     return f"+{len(names)}"
 
 
+def mux_link_down(now=None):
+    """True when 5tratMux has not given a reply the display could use for
+    MUX_LINK_SECONDS: then a real attack could not reach the screen. Counted
+    from start-up until the first good reply, so a 5tratMux that never
+    answers is shown too. Read by the render loop, so a poller that has
+    stopped altogether is caught as well."""
+    now = time.monotonic() if now is None else now
+    last = TELEMETRY.mux_good_at
+    since = TELEMETRY.started_at if last is None else last
+    return not (0 <= now - since <= MUX_LINK_SECONDS)
+
+
+def note_mux_link(down):
+    """Log when the 5tratMux link is lost and when it is back, once each."""
+    if down != getattr(note_mux_link, "down", False):
+        note_mux_link.down = down
+        print("oled: " + ("5tratMux has not given a usable reply for "
+                          f"{MUX_LINK_SECONDS:g} s; attacks cannot be shown"
+                          if down else "5tratMux is being read again"),
+              file=sys.stderr, flush=True)
+
+
 def page_main(night, active):
     clear()
     center_text(0, TITLE, FONT)
-    center_text(16, now_local().strftime("%d/%m %H:%M"), FONT_S)
+    stamp = now_local().strftime("%d/%m %H:%M")
+    if mux_link_down():
+        # Without 5tratMux an attack cannot reach the screen; say so here,
+        # because otherwise the pages look exactly as they do with no attack.
+        stamp = f"{stamp} {MUX_LINK_DOWN_MARK}"
+    center_text(16, stamp, FONT_S)
     unanswered = getattr(active, "unanswered", 0)
     total = getattr(active, "total", 0)
     if getattr(active, "pending", False):
@@ -627,6 +654,10 @@ MUX_STATUS_URL = "http://127.0.0.1:21222/api/status?compact=1"
 MUX_POLL_SECONDS = 5.0
 MUX_UNCONFIRMED_SECONDS = 20.0      # after this long without a good read, the attack page says so
 MUX_UNCONFIRMED_TITLE = "ATTACK (NO UPDATE)"
+# With no reply the display could use for this long, the main page says so.
+# A poll starts every 5 s and may take up to 15 s, so 30 s is two polls missed.
+MUX_LINK_SECONDS = 30.0
+MUX_LINK_DOWN_MARK = "NO MUX"
 MUX_HTTP_TIMEOUT = 12.0        # 5tratMux can take 9 s or more to start answering
 MUX_HTTP_TOTAL_SECONDS = 15.0
 
@@ -920,6 +951,10 @@ class Telemetry:
         self.active_coins = ActiveCoins(pending=True)     # written by poll_pools
         self.network = ("no-ip", (False, None, "", ""))   # written by poll_network
         self.mux_attack = None                            # written by poll_mux
+        # When 5tratMux last gave a reply the display could use (an attack, or
+        # a clear "no attack"). Written by poll_mux; None until the first one.
+        self.mux_good_at = None
+        self.started_at = time.monotonic()
         self.pools_ready = threading.Event()
         self.mux_ready = threading.Event()
 
@@ -929,6 +964,9 @@ TELEMETRY = Telemetry()
 
 def poll_mux():
     new_mux_attack = fetch_mux_attack()
+    if new_mux_attack is not None:
+        # A reply the display could use, whatever it says: 5tratMux is being read.
+        TELEMETRY.mux_good_at = time.monotonic()
 
     if (new_mux_attack and mux_time_left(new_mux_attack) <= 0
             and mux_time_left(TELEMETRY.mux_attack) > 0):
@@ -995,6 +1033,7 @@ def main():
 
             active_coins = TELEMETRY.active_coins
             mux_attack = TELEMETRY.mux_attack
+            note_mux_link(mux_link_down())
 
             # Real MUX attacks temporarily take over the OLED until the
             # countdown reaches zero locally. An expired snapshot is simply
