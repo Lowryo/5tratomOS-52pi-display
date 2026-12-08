@@ -43,7 +43,7 @@ Open a terminal on the Pi as your normal user and run:
 curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main/install.sh | bash
 ```
 
-That installs release `v1.1.0`. The installer downloads the program files from one fixed commit and checks them against SHA-256 values built into it, so nothing is installed if a file does not match.
+That installs release `v1.2.0`. The installer downloads the program files from one fixed commit and checks them against SHA-256 values built into it, so nothing is installed if a file does not match.
 
 Or download the repository and run the installer from it:
 
@@ -114,7 +114,7 @@ curl -fsS --noproxy '*' -m 2 http://127.0.0.1:21212/api/pool; echo
 
 `--noproxy '*'` makes the request go straight to the pool, as the display's does, `-m 2` gives up after two seconds as the display does, and `-fsS` prints an error for a refused connection or an HTTP error. Expect a short JSON reply with a `workers` number. This shows that the pool answers; it does not prove the older version accepts the reply.
 
-The 5tratMux address (`MUX_STATUS_URL` in `oled.py`) also has to be a numeric IP address from v1.1.0. From the next release, the main page shows `NO MUX` after the date when 5tratMux has not given a reply the display could use for 30 seconds (counted from start-up until the first one): while it shows, an attack could not reach the screen. The journal says when that starts and when 5tratMux is being read again. In earlier versions the display looks the same with 5tratMux unreachable as with 5tratMux reachable and no attack running. Check it on the Pi with its address as written, for example:
+The 5tratMux address (`MUX_STATUS_URL` in `oled.py`) also has to be a numeric IP address from v1.1.0. From v1.2.0, the main page shows `NO MUX` after the date when 5tratMux has not given a reply the display could use for 30 seconds (counted from start-up until the first one): while it shows, an attack could not reach the screen. The journal says when that starts and when 5tratMux is being read again. In earlier versions the display looks the same with 5tratMux unreachable as with 5tratMux reachable and no attack running. Check it on the Pi with its address as written, for example:
 
 ```bash
 MUX_REPLY="$(curl -fsS --noproxy '*' -m 15 'http://127.0.0.1:21222/api/status?compact=1')" && printf '%s' "$MUX_REPLY" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("aiAttack:", d.get("aiAttack") if isinstance(d, dict) else "reply is JSON but not an object, so the display cannot use it")'
