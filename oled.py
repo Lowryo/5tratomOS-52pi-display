@@ -81,21 +81,17 @@ LOG_FD = 2
 _log_queue = queue.Queue(maxsize=32)
 _log_writer = None
 _log_writer_lock = threading.Lock()
-_log_written = threading.Condition()
-_log_lines_done = 0         # lines the writer has finished with (written or failed)
 
 
 def _write_log_lines():
-    global _log_lines_done
     while True:
-        line = _log_queue.get()
+        line, done = _log_queue.get()
         with contextlib.suppress(Exception):    # a journal that cannot be written to is not the display's problem
             data = (line + "\n").encode("utf-8", "replace")
             while data:
                 data = data[os.write(LOG_FD, data):]
-        with _log_written:
-            _log_lines_done += 1
-            _log_written.notify_all()
+        if done is not None:
+            done.set()          # this line has been tried, whatever the outcome
 
 
 def _start_log_writer():
@@ -111,12 +107,17 @@ def _start_log_writer():
             _log_writer = writer
 
 
-def emit(msg):
-    """Queue one journal line without waiting. Never raises."""
+def emit(msg, done=None):
+    """Queue one journal line without waiting. Never raises. `done`, if given,
+    is an Event set once the writer has tried this line; it returns True if
+    the line was queued at all."""
     with contextlib.suppress(Exception):
         _start_log_writer()
-    with contextlib.suppress(Exception):
-        _log_queue.put_nowait(f"oled: {msg}")
+    try:
+        _log_queue.put_nowait((f"oled: {msg}", done))
+        return True
+    except Exception:
+        return False
 
 
 def log(key, msg, every=60.0):
@@ -145,13 +146,9 @@ def give_up(msg):
     effort: the exit happens within GIVE_UP_LOG_WAIT whether or not the journal
     takes it."""
     with contextlib.suppress(Exception):
-        with _log_written:
-            target = _log_lines_done + _log_queue.qsize() + 1
-        emit(msg)
-        deadline = time.monotonic() + GIVE_UP_LOG_WAIT
-        with _log_written:
-            while _log_lines_done < target and time.monotonic() < deadline:
-                _log_written.wait(max(0.0, deadline - time.monotonic()))
+        tried = threading.Event()       # set by the writer for this line, and no other
+        if emit(msg, tried):
+            tried.wait(GIVE_UP_LOG_WAIT)
     raise SystemExit(1)
 
 
