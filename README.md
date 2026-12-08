@@ -104,13 +104,25 @@ After editing, restart the service:
 sudo systemctl restart 5tratum-oled.service
 ```
 
-Then check that the pools still answer: a running service does not mean every pool was reached. The check below reads the `COINS` list from the program file the running service was started with (taken from the process itself, so folders with spaces and systemd overrides are handled; the service must be running), then asks each configured address the way the display does: numeric addresses only, no redirects, half a second per network step, two seconds per pool in all, at most 1 MB read, and the same rule for the worker count (a whole number from 0 to 1,000,000, read exactly). One pool's trouble does not stop the others being checked. It sends nothing to the panel and does not touch the running service.
+Then check that the pools still answer: a running service does not mean every pool was reached. The check below reads the `COINS` list from the program file the running service was started with (taken from the process itself, so folders with spaces and systemd overrides are handled; the service must be running, and `sudo` is used to read the process details), then asks each configured address the way the display does: numeric addresses only, no redirects, half a second per network step, two seconds per pool in all, at most 1 MB read, and the same rule for the worker count (a whole number from 0 to 1,000,000, read exactly). One pool's trouble does not stop the others being checked. It sends nothing to the panel and does not touch the running service.
 
 ```bash
 OLED_PID="$(systemctl show -p MainPID --value 5tratum-oled.service)"
-OLED_PY="$(tr '\0' '\n' < "/proc/${OLED_PID:-0}/cmdline" 2>/dev/null | grep 'oled\.py$' | tail -1)"
-echo "checking ${OLED_PY:?the display service is not running, so the program it runs cannot be read}"
-python3 - "$OLED_PY" <<'PY'
+OLED_PY=""
+if [ "${OLED_PID:-0}" -gt 0 ]; then
+  # Read with sudo: /proc may hide another user's processes. A relative path is resolved
+  # against the service's own working folder, not this shell's.
+  OLED_PY="$(sudo cat "/proc/$OLED_PID/cmdline" | tr '\0' '\n' | grep 'oled\.py$' | tail -1)"
+  case "$OLED_PY" in
+    /*|"") ;;
+    *) OLED_PY="$(sudo readlink "/proc/$OLED_PID/cwd")/$OLED_PY" ;;
+  esac
+fi
+if [ -z "$OLED_PY" ]; then
+  echo "The display service is not running, or its program could not be read; start it and try again."
+else
+echo "checking $OLED_PY"
+python3 - <(sudo cat "$OLED_PY") <<'PY'
 import ast, http.client, ipaddress, json, re, socket, sys, threading, time
 from decimal import Decimal
 from urllib.parse import urlsplit
@@ -132,6 +144,7 @@ def count(value):
     return value if isinstance(value, int) and 0 <= value <= 1_000_000 else None
 
 def ask(url):
+    started = time.monotonic()      # the clock starts where the display's does, before the address is checked
     parts = urlsplit(url)
     if parts.scheme != "http":
         return "NOT ASKED: only http addresses are read"
@@ -140,7 +153,6 @@ def ask(url):
         port = parts.port or 80
     except ValueError:
         return "NOT ASKED: the address is not a numeric IP and port"
-    started = time.monotonic()
     connection = http.client.HTTPConnection(parts.hostname, port, timeout=0.5)
     cut = threading.Event()
     held = []           # the socket itself, kept here: the connection may let go of it once the reply starts
@@ -208,6 +220,7 @@ for coin in coins:
         result = f"NOT CHECKED ({type(error).__name__})"
     print(f"{coin.get('name', '?'):6} {url}  {result}")
 PY
+fi
 ```
 
 `OK` means the reply passed this check's copy of the display's rules: the same request, limits and worker-count rule. `NO ANSWER` means nothing answered at that address, and `NO ANSWER IN TIME` that it did not answer within the display's limits. `ANSWERED, NOT USABLE` and `TOO SLOW` mean something answered but the display counts the pool as not answering. This is a close copy of the display's rules for reading a pool, not the display itself: if it says `OK` and the display still shows the pool as `n/a`, the display's own verdict is the one that counts.
