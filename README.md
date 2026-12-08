@@ -43,7 +43,7 @@ Open a terminal on the Pi as your normal user and run:
 curl -fsSL https://raw.githubusercontent.com/Lowryo/5tratomOS-52pi-display/main/install.sh | bash
 ```
 
-That installs release `v1.0.1`. The installer downloads the program files from one fixed commit and checks them against SHA-256 values built into it, so nothing is installed if a file does not match.
+That installs release `v1.1.0`. The installer downloads the program files from one fixed commit and checks them against SHA-256 values built into it, so nothing is installed if a file does not match.
 
 Or download the repository and run the installer from it:
 
@@ -93,14 +93,36 @@ The settings are constants at the top of `/opt/5tratum-oled/oled.py`:
 | `I2C_ADDR` | `0x3C` | I2C address of the panel |
 | `PAGE_SECONDS` | `8.0` | Seconds each page is shown |
 | `NIGHT_START_HOUR` / `NIGHT_END_HOUR` | `23` / `7` | Hours between which the display is dimmed (the range may cross midnight; equal values turn dimming off) |
-| `COINS` | BCH2, BCH, BTC, DGB, PPC, 5TRAT | Pools to poll and their local API addresses |
+| `COINS` | BCH2, BCH, BTC, DGB, PPC, 5TRAT | Pools to poll and their local API addresses (numeric IP addresses only, see below) |
 | `TITLE` | `5TRATUMOS` | Heading on the main page |
+
+Every address in `COINS` (and the 5tratMux address) must be a numeric IP address such as `127.0.0.1`, not a host name such as `localhost` or `pool.local`. The display never looks a name up, so a slow or broken name service cannot hold it up; a pool given by name is shown as not answering. Versions before v1.1.0 accepted names, so check this if you copy settings over from an older install.
 
 After editing, restart the service:
 
 ```bash
 sudo systemctl restart 5tratum-oled.service
 ```
+
+Then check that the pools still answer: a running service does not mean every pool was reached. From v1.1.0 the display itself is the check. On the main page, `ACTIVE: n` counts the pools with miners connected, and `(k n/a)` after it means `k` pools gave no reply the display could use. If `(k n/a)` appears, look at each `COINS` entry: a pool written as a host name instead of a numeric address is never asked, and a pool whose API is down, at another port, or answering with something other than its usual reply counts as not answering.
+
+Versions before v1.1.0 (v1.0.1, for example, if an install was rolled back to it) do not show `(k n/a)`, so there a missing count proves nothing. Check each pool directly instead, on the Pi itself and with each `COINS` address exactly as written there (the defaults are loopback addresses, which only the Pi can reach), for example:
+
+```bash
+curl -fsS --noproxy '*' -m 2 http://127.0.0.1:21212/api/pool; echo
+```
+
+`--noproxy '*'` makes the request go straight to the pool, as the display's does, `-m 2` gives up after two seconds as the display does, and `-fsS` prints an error for a refused connection or an HTTP error. Expect a short JSON reply with a `workers` number. This shows that the pool answers; it does not prove the older version accepts the reply.
+
+The 5tratMux address (`MUX_STATUS_URL` in `oled.py`) also has to be a numeric IP address from v1.1.0, and the pool count does not show whether 5tratMux is being read: the display looks the same with 5tratMux unreachable as with 5tratMux reachable and no attack running. Check it on the Pi with its address as written, for example:
+
+```bash
+MUX_REPLY="$(curl -fsS --noproxy '*' -m 15 'http://127.0.0.1:21222/api/status?compact=1')" && printf '%s' "$MUX_REPLY" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("aiAttack:", d.get("aiAttack") if isinstance(d, dict) else "reply is JSON but not an object, so the display cannot use it")'
+```
+
+An error from `curl` means either no answer (it names the connection problem) or an HTTP error such as 404, which usually means a wrong address or path; the reply is then not checked further. An error from `python3` means 5tratMux answered but the reply is not JSON; JSON that is not an object (a list, say) is reported as such. Otherwise the line shows the `aiAttack` part of the reply, which is the part the display reads: an object (with `"active": false` when no attack is running) is what the display expects, and `None` means that part is missing. Like the pool check, this shows what 5tratMux sends; it is not the display's own verdict.
+
+The main page appears within a minute of a restart once the panel is ready, with two exceptions. If the panel does not answer on the I2C bus, the service keeps trying for up to five minutes before starting again, and nothing is shown meanwhile: that is a display or wiring problem, not a pool one (`journalctl -u 5tratum-oled.service` says "display not answering"). And an attack page can hold the screen: one 5tratMux reported as running, or one it has since stopped confirming (marked `NO UPDATE`), until the attack's end time or until 5tratMux says no attack is running. Read the pool count once the main page is back, and only after any install, rollback or edit has finished and the service has restarted.
 
 Running the installer again replaces `oled.py`, so keep a note of any changes you make.
 
