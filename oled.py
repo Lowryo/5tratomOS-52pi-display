@@ -580,10 +580,13 @@ def mux_link_down(now=None):
     from start-up until the first good reply, so a 5tratMux that never
     answers is shown too. Read by the render loop, so a poller that has
     stopped altogether is caught as well."""
-    now = time.monotonic() if now is None else now
+    # The stamp is read before the clock: a poll that lands in between then
+    # gives a stamp at most as new as the clock, never one from its future.
     last = TELEMETRY.mux_good_at
     since = TELEMETRY.started_at if last is None else last
-    return not (0 <= now - since <= MUX_LINK_SECONDS)
+    now = time.monotonic() if now is None else now
+    # A stamp newer than the clock is still a fresh reply, not a lost link.
+    return now - since > MUX_LINK_SECONDS
 
 
 def note_mux_link(down):
@@ -596,11 +599,11 @@ def note_mux_link(down):
               file=sys.stderr, flush=True)
 
 
-def page_main(night, active):
+def page_main(night, active, mux_down=None):
     clear()
     center_text(0, TITLE, FONT)
     stamp = now_local().strftime("%d/%m %H:%M")
-    if mux_link_down():
+    if mux_link_down() if mux_down is None else mux_down:
         # Without 5tratMux an attack cannot reach the screen; say so here,
         # because otherwise the pages look exactly as they do with no attack.
         stamp = f"{stamp} {MUX_LINK_DOWN_MARK}"
@@ -1033,7 +1036,9 @@ def main():
 
             active_coins = TELEMETRY.active_coins
             mux_attack = TELEMETRY.mux_attack
-            note_mux_link(mux_link_down())
+            # One decision per frame, for both the journal and the page.
+            mux_down = mux_link_down()
+            note_mux_link(mux_down)
 
             # Real MUX attacks temporarily take over the OLED until the
             # countdown reaches zero locally. An expired snapshot is simply
@@ -1056,7 +1061,7 @@ def main():
             p = all_pages[page_idx]
 
             if p == "main":
-                page_main(night, active_coins)
+                page_main(night, active_coins, mux_down)
             elif p == "network":
                 page_network(night)
             else:
